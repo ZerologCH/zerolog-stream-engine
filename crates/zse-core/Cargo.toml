@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core streaming engine for ZeroLog Stream Engine (ZSE): unified bounded log, 1-to-N fan-out, DRR fairness, RunFence, auth refresh/revocation, SSRF guard, and provider normalizers."
 
 [dependencies]
