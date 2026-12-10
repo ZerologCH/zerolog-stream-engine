@@ -567,4 +567,13 @@ fn fence_pruning_preserves_live_children_and_control_seq() {
     let (affected, _) = fence.cancel_stream("p_live", true);
     assert!(affected.contains(&"p_live".to_string()));
     assert!(affected.contains(&"c_live".to_string()));
+
+    // Regression: dead/closed parent with live child & grandchild MUST keep its link so cancel cascades!
+    assert!(fence.register_child("p_closed", "mid_closed"));
+    assert!(fence.register_child("mid_closed", "c_still_live"));
+    fence.prune_with_liveness(8_192, |sid| sid == "c_still_live");
+    let (cascade, _) = fence.cancel_stream("p_closed", true);
+    assert!(cascade.contains(&"p_closed".to_string()));
+    assert!(cascade.contains(&"mid_closed".to_string()));
+    assert!(cascade.contains(&"c_still_live".to_string()));
 }

@@ -199,9 +199,10 @@ impl AppState {
                         }
                         drop(fence_snapshot);
                         let mut fences = gc_state.fences.lock().expect("fences mutex");
-                        fences.retain(|_, f| {
+                        fences.retain(|(tid, sid), f| {
                             Arc::strong_count(f) > 1
                                 || f.has_pending_hitl()
+                                || gc_state.router.session_active_stream_count(tid, sid) > 0
                                 || f.idle_ms(now_ms) < fence_idle_ttl_ms
                         });
                         if fences.capacity() > 256 && fences.len().saturating_mul(4) < fences.capacity() {

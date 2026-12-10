@@ -403,17 +403,41 @@ impl RunFence {
             ..
         } = &mut *g;
 
-        // 1. Reclaim closed/cancelled/dead children_by_parent entries first (live parents preserved!).
-        children_by_parent.retain(|parent, (children, _)| {
-            let parent_dead = cancelled_streams.contains_key(parent)
-                || closed_streams.contains(parent)
-                || !is_live(parent);
-            if parent_dead {
-                return false;
+        // 1. Reclaim dead children_by_parent subtrees ONLY when no live descendants remain!
+        // Keeping closed/non-live ancestors that still have live children/grandchildren ensures
+        // `cancel_stream(parent, true)` continues to cascade cleanly to all live descendants.
+        let mut has_live: HashSet<String> = HashSet::new();
+        for (parent, (children, _)) in children_by_parent.iter() {
+            if !cancelled_streams.contains_key(parent)
+                && !closed_streams.contains(parent)
+                && is_live(parent)
+            {
+                has_live.insert(parent.clone());
             }
-            children.retain(|c| {
-                !cancelled_streams.contains_key(c) && !closed_streams.contains(c) && is_live(c)
-            });
+            for c in children {
+                if !cancelled_streams.contains_key(c)
+                    && !closed_streams.contains(c)
+                    && is_live(c)
+                {
+                    has_live.insert(c.clone());
+                }
+            }
+        }
+        // Propagate liveness upward through ancestor links (bounded by tree depth).
+        for _ in 0..32 {
+            let mut changed = false;
+            for (parent, (children, _)) in children_by_parent.iter() {
+                if !has_live.contains(parent) && children.iter().any(|c| has_live.contains(c)) {
+                    has_live.insert(parent.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        children_by_parent.retain(|_, (children, _)| {
+            children.retain(|c| has_live.contains(c));
             !children.is_empty()
         });
         // If STILL over cap (e.g., unit test flooding unclosed parents without liveness oracle),
