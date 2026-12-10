@@ -718,7 +718,9 @@ async fn run_fanout_ws_isolation_profile(run_index: usize) -> ProfileSummary {
                 "type": "hello",
                 "payload": { "versions": [1], "codecs": ["json"], "required_features": [], "optional_features": [] }
             });
-            ws.send(WsMsg::Text(hello.to_string().into())).await.unwrap();
+            ws.send(WsMsg::Text(hello.to_string().into()))
+                .await
+                .unwrap();
             let _ = ws.next().await;
 
             let sub = json!({

@@ -32,7 +32,11 @@ pub fn os_random_bytes(len: usize) -> Vec<u8> {
     while filled < len {
         let mut h = Sha256::new();
         h.update(now_unix_ms().to_le_bytes());
-        h.update(ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        h.update(
+            ENTROPY_COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .to_le_bytes(),
+        );
         h.update(std::process::id().to_le_bytes());
         let digest = h.finalize();
         let take = (len - filled).min(digest.len());

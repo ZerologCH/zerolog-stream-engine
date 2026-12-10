@@ -214,7 +214,8 @@ impl RunFence {
     }
 
     fn touch_activity(&self) {
-        self.last_activity_ms.store(now_unix_ms(), Ordering::Relaxed);
+        self.last_activity_ms
+            .store(now_unix_ms(), Ordering::Relaxed);
     }
 
     pub fn idle_ms(&self, now_ms: u64) -> u64 {
@@ -415,10 +416,7 @@ impl RunFence {
                 has_live.insert(parent.clone());
             }
             for c in children {
-                if !cancelled_streams.contains_key(c)
-                    && !closed_streams.contains(c)
-                    && is_live(c)
-                {
+                if !cancelled_streams.contains_key(c) && !closed_streams.contains(c) && is_live(c) {
                     has_live.insert(c.clone());
                 }
             }

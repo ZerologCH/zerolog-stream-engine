@@ -481,8 +481,12 @@ fn slow_reader_on_evicted_closed_stream_gets_gap_unrecoverable() {
         })
         .unwrap();
     let scopes = vec!["stream".to_string()];
-    let mut slow = router.subscribe("s_done", "t_a", "sess_1", &scopes, true).unwrap();
-    let mut fast = router.subscribe("s_done", "t_a", "sess_1", &scopes, true).unwrap();
+    let mut slow = router
+        .subscribe("s_done", "t_a", "sess_1", &scopes, true)
+        .unwrap();
+    let mut fast = router
+        .subscribe("s_done", "t_a", "sess_1", &scopes, true)
+        .unwrap();
     for i in 0..5 {
         router
             .publish_payload(
@@ -534,7 +538,10 @@ fn slow_reader_on_evicted_closed_stream_gets_gap_unrecoverable() {
     // Slow reader missed evicted frames -> MUST get GapUnrecoverable (B1 regression)
     assert!(matches!(
         router.poll_next(&mut slow),
-        PollFrame::GapUnrecoverable { expected_seq: 1, oldest_available: 6 }
+        PollFrame::GapUnrecoverable {
+            expected_seq: 1,
+            oldest_available: 6
+        }
     ));
 }
 

@@ -217,7 +217,10 @@ impl AppState {
     }
 
     /// Atomically acquire both global and per-tenant connection slots (closes TOCTOU + T-17).
-    fn try_acquire_connection_slot(self: &Arc<Self>, tenant_id: &str) -> Option<ConnectionSlotGuard> {
+    fn try_acquire_connection_slot(
+        self: &Arc<Self>,
+        tenant_id: &str,
+    ) -> Option<ConnectionSlotGuard> {
         let mut tc = self
             .tenant_connections
             .lock()
@@ -560,7 +563,8 @@ async fn handle_ws_connection(
         "resume_supported": !state.config.privacy_disable_replay
     });
     if !state.config.privacy_disable_replay {
-        hello_ack_payload["resume_token"] = json!(state.mint_initial_resume_token(&claims, &conn_id));
+        hello_ack_payload["resume_token"] =
+            json!(state.mint_initial_resume_token(&claims, &conn_id));
     }
 
     let ack_json = make_conn_envelope("hello.ack", hello_ack_payload);
@@ -996,8 +1000,9 @@ async fn handle_ws_connection(
                 ws_tx.send(Message::Text(term.into())),
             )
             .await;
-            let _ = tokio::time::timeout(Duration::from_millis(100), ws_tx.send(Message::Close(None)))
-                .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(100), ws_tx.send(Message::Close(None)))
+                    .await;
             break;
         }
 
@@ -1770,11 +1775,17 @@ async fn control_post_handler(
     };
     let env = match decode_envelope_str(&body, limits) {
         Ok(e) => e,
-        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid ZSP control envelope.").into_response(),
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "Invalid ZSP control envelope.").into_response()
+        }
     };
     if !matches!(
         env.event_type.as_str(),
-        "control.cancel" | "control.abort_all" | "control.pause" | "control.resume" | "control.steer"
+        "control.cancel"
+            | "control.abort_all"
+            | "control.pause"
+            | "control.resume"
+            | "control.steer"
     ) {
         return (StatusCode::BAD_REQUEST, "Expected a control.* event type.").into_response();
     }
@@ -1799,7 +1810,10 @@ async fn control_post_handler(
             if req_gen != handle.auth_state.connection_gen {
                 return (StatusCode::CONFLICT, "Stale connection_gen.").into_response();
             }
-            (Some(handle.pause_tx.clone()), Some(handle.emergency_tx.clone()))
+            (
+                Some(handle.pause_tx.clone()),
+                Some(handle.emergency_tx.clone()),
+            )
         } else {
             (None, None)
         }
@@ -1947,7 +1961,9 @@ async fn synthetic_start_handler(
     }
     let req: SyntheticStartReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid synthetic request JSON.").into_response(),
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "Invalid synthetic request JSON.").into_response()
+        }
     };
     if req.streams == 0 {
         return (StatusCode::BAD_REQUEST, "streams must be >= 1").into_response();
@@ -1963,7 +1979,10 @@ async fn synthetic_start_handler(
         .saturating_sub(existing_active);
     let count = req.streams.min(remaining);
     if count == 0 {
-        return (StatusCode::TOO_MANY_REQUESTS, "Session active stream limit reached.")
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Session active stream limit reached.",
+        )
             .into_response();
     }
 
@@ -2247,12 +2266,18 @@ async fn compat_ag_ui_handler(
     }
     let mut body = String::new();
     for (ty, p) in [
-        ("run.start", json!({ "stream_id": "s_compat", "run_id": "r_compat" })),
+        (
+            "run.start",
+            json!({ "stream_id": "s_compat", "run_id": "r_compat" }),
+        ),
         (
             "text.delta",
             json!({ "message_id": "m_1", "text": "Hello via AG-UI bridge" }),
         ),
-        ("run.end", json!({ "stream_id": "s_compat", "run_id": "r_compat", "reason": "completed" })),
+        (
+            "run.end",
+            json!({ "stream_id": "s_compat", "run_id": "r_compat", "reason": "completed" }),
+        ),
     ] {
         if let Some(chunk) = to_ag_ui_sse(ty, &p) {
             body.push_str(&chunk);

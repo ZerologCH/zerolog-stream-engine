@@ -279,7 +279,10 @@ mod tests {
         });
         let (redacted_auth, was_auth) = redact_envelope_value(auth_ref);
         assert!(was_auth);
-        assert_eq!(redacted_auth["payload"]["token"], REDACTED_TOKEN_PLACEHOLDER);
+        assert_eq!(
+            redacted_auth["payload"]["token"],
+            REDACTED_TOKEN_PLACEHOLDER
+        );
         decode_envelope_str(&redacted_auth.to_string(), ProtocolLimits::default())
             .expect("redacted auth.refresh must remain ZSP-valid");
     }

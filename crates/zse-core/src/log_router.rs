@@ -223,12 +223,7 @@ impl StreamRouter {
     }
 
     /// Verify that `stream_id` exists and belongs to `(tenant_id, session_id)` (B1/B3 ownership guard).
-    pub fn assert_stream_owner(
-        &self,
-        stream_id: &str,
-        tenant_id: &str,
-        session_id: &str,
-    ) -> bool {
+    pub fn assert_stream_owner(&self, stream_id: &str, tenant_id: &str, session_id: &str) -> bool {
         let idx = self.shard_idx(stream_id);
         let shard = self.shards[idx].lock().expect("shard mutex");
         shard
@@ -390,7 +385,8 @@ impl StreamRouter {
     /// 3. Enforces `global_log_bytes` against the heaviest tenant first (noisy-neighbor isolation).
     /// 4. Performs at most one bounded pass per threshold so pinned/1-frame rings never stall O(N).
     fn enforce_memory_caps_if_needed(&self, active_tenant_id: &str) {
-        let over_tenant = self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes;
+        let over_tenant =
+            self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes;
         let over_global = self.accounting.global_bytes() >= self.limits.global_log_bytes;
         if !over_tenant && !over_global {
             return;

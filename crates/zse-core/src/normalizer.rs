@@ -614,7 +614,9 @@ pub fn normalize_openai_chat_chunk(
     if let Some(tp) = think_parser {
         std::mem::swap(
             tp,
-            state.think_parser.get_or_insert_with(StreamingThinkParser::new),
+            state
+                .think_parser
+                .get_or_insert_with(StreamingThinkParser::new),
         );
         let out = normalize_openai_chat_chunk_stateful(raw_data, message_id, &mut state);
         if let Some(updated) = state.think_parser.take() {

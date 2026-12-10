@@ -131,7 +131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            tracing::info!("graceful shutdown initiated: /readyz -> 503, draining live connections");
+            tracing::info!(
+                "graceful shutdown initiated: /readyz -> 503, draining live connections"
+            );
             drain_state.start_drain();
             tokio::time::sleep(Duration::from_secs(2)).await;
         })
