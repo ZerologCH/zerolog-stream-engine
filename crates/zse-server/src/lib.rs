@@ -387,7 +387,7 @@ fn try_make_conn_envelope(event_type: &str, payload: Value) -> Option<String> {
 
 fn make_conn_envelope(event_type: &str, payload: Value) -> String {
     try_make_conn_envelope(event_type, payload).unwrap_or_else(|| {
-        r#"{"v":1,"stream_id":"_conn","run_id":"_conn","epoch":"0","seq":"0","type":"error","payload":{"code":"ZSP_E_INTERNAL","class":"internal_error","retryable":false,"message":"Control envelope encoding failed.","scope":"connection"}}"#
+        r#"{"v":1,"stream_id":"_conn","run_id":"_conn","epoch":"0","seq":"0","type":"error","payload":{"code":"ZSP_E_INTERNAL","class":"fatal_session","retryable":false,"message":"Control envelope encoding failed.","scope":"connection"}}"#
             .to_string()
     })
 }
@@ -1108,7 +1108,7 @@ async fn handle_ws_connection(
                     "error",
                     json!({
                         "code": "ZSP_E_SERVER_HANDOVER",
-                        "class": "transient_transport",
+                        "class": "retryable",
                         "retryable": true,
                         "retry_after_ms": 250,
                         "message": "Server draining for graceful handover; reconnect and resume.",
@@ -1629,7 +1629,7 @@ fn build_sse_response(
                             "error",
                             json!({
                                 "code": "ZSP_E_SERVER_HANDOVER",
-                                "class": "transient_transport",
+                                "class": "retryable",
                                 "retryable": true,
                                 "retry_after_ms": 250,
                                 "message": "Server draining for graceful handover; reconnect and resume.",
