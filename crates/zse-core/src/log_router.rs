@@ -140,10 +140,14 @@ pub struct StreamRouter {
     accounting: Arc<MemoryAccounting>,
     limits: RuntimeLimits,
     privacy_disable_replay: bool,
+    start_instant: Instant,
+    last_purge_ms: AtomicU64,
+    evict_backoff_until_ms: AtomicU64,
     pub total_published: AtomicU64,
     pub total_evicted: AtomicU64,
     pub total_gaps: AtomicU64,
     pub active_streams_count: AtomicU64,
+    pub closed_streams_count: AtomicU64,
 }
 
 impl StreamRouter {
@@ -161,11 +165,19 @@ impl StreamRouter {
             accounting,
             limits,
             privacy_disable_replay,
+            start_instant: Instant::now(),
+            last_purge_ms: AtomicU64::new(0),
+            evict_backoff_until_ms: AtomicU64::new(0),
             total_published: AtomicU64::new(0),
             total_evicted: AtomicU64::new(0),
             total_gaps: AtomicU64::new(0),
             active_streams_count: AtomicU64::new(0),
+            closed_streams_count: AtomicU64::new(0),
         })
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
     }
 
     fn shard_idx(&self, stream_id: &str) -> usize {
@@ -222,6 +234,13 @@ impl StreamRouter {
         shard
             .get(stream_id)
             .is_some_and(|e| e.meta.tenant_id == tenant_id && e.meta.session_id == session_id)
+    }
+
+    /// O(1) single-shard check whether `stream_id` currently exists and is open (not closed).
+    pub fn is_stream_open(&self, stream_id: &str) -> bool {
+        let idx = self.shard_idx(stream_id);
+        let shard = self.shards[idx].lock().expect("shard mutex");
+        shard.get(stream_id).is_some_and(|e| !e.closed)
     }
 
     /// Count active (non-closed) streams owned by a session (cumulative session quota check).
@@ -377,25 +396,44 @@ impl StreamRouter {
             return;
         }
 
-        // Fast path: reclaim closed streams older than replay_ttl_secs before evicting any live frames.
+        let now_ms = self.elapsed_ms();
+        // Fast path: reclaim closed streams older than replay_ttl_secs, rate-limited to avoid O(N) scan per publish.
         let ttl = Duration::from_secs(self.limits.replay_ttl_secs);
-        if !ttl.is_zero() {
-            let _ = self.purge_closed_streams(ttl);
+        if !ttl.is_zero() && self.closed_streams_count.load(Ordering::Relaxed) > 0 {
+            let last_purge = self.last_purge_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_purge) >= 250
+                && self
+                    .last_purge_ms
+                    .compare_exchange(last_purge, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let _ = self.purge_closed_streams(ttl);
+            }
         }
 
+        // Back off briefly if a recent full eviction sweep freed 0 frames (e.g. pinned/1-frame rings at cap).
+        if now_ms < self.evict_backoff_until_ms.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let mut freed_total = 0usize;
         if self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes {
             let target_down = (self.limits.per_tenant_log_bytes * 7) / 8;
-            self.evict_tenant_until(active_tenant_id, target_down, true);
+            freed_total += self.evict_tenant_until(active_tenant_id, target_down, true);
         }
 
         if self.accounting.global_bytes() >= self.limits.global_log_bytes {
             let target_global = (self.limits.global_log_bytes * 7) / 8;
             if let Some((heaviest, _)) = self.accounting.heaviest_tenant() {
-                self.evict_tenant_until(&heaviest, target_global, false);
+                freed_total += self.evict_tenant_until(&heaviest, target_global, false);
             }
             if self.accounting.global_bytes() >= self.limits.global_log_bytes {
-                // Single bounded fallback pass (closed streams first, then open streams)
+                // Single bounded fallback pass (closed streams first when any exist, then open streams)
+                let has_closed = self.closed_streams_count.load(Ordering::Relaxed) > 0;
                 for closed_only in [true, false] {
+                    if closed_only && !has_closed {
+                        continue;
+                    }
                     for shard_lock in &self.shards {
                         let mut shard = shard_lock.lock().expect("shard mutex");
                         for entry in shard.values_mut() {
@@ -408,6 +446,7 @@ impl StreamRouter {
                             {
                                 if entry.force_evict_oldest().is_some() {
                                     self.total_evicted.fetch_add(1, Ordering::Relaxed);
+                                    freed_total += 1;
                                 } else {
                                     break;
                                 }
@@ -420,11 +459,26 @@ impl StreamRouter {
                 }
             }
         }
+
+        if freed_total == 0 {
+            self.evict_backoff_until_ms
+                .store(now_ms.saturating_add(50), Ordering::Relaxed);
+        }
     }
 
-    fn evict_tenant_until(&self, tenant_id: &str, target_bytes: usize, check_tenant_counter: bool) {
+    fn evict_tenant_until(
+        &self,
+        tenant_id: &str,
+        target_bytes: usize,
+        check_tenant_counter: bool,
+    ) -> usize {
+        let mut freed = 0usize;
+        let has_closed = self.closed_streams_count.load(Ordering::Relaxed) > 0;
         // Two-stage pass: drain closed streams first (down to 0 frames), only touching open streams if still over budget.
         for closed_only in [true, false] {
+            if closed_only && !has_closed {
+                continue;
+            }
             for shard_lock in &self.shards {
                 let mut shard = shard_lock.lock().expect("shard mutex");
                 for entry in shard.values_mut() {
@@ -446,6 +500,7 @@ impl StreamRouter {
                         }
                         if entry.force_evict_oldest().is_some() {
                             self.total_evicted.fetch_add(1, Ordering::Relaxed);
+                            freed += 1;
                         } else {
                             break;
                         }
@@ -457,10 +512,11 @@ impl StreamRouter {
                     self.accounting.global_bytes()
                 };
                 if current <= target_bytes {
-                    return;
+                    return freed;
                 }
             }
         }
+        freed
     }
 
     /// Register a connection-level `Notify` waker on a subscribed stream for event-driven wakeup.
@@ -687,6 +743,21 @@ impl StreamRouter {
                 cursor.next_seq = cursor.next_seq.saturating_add(1);
                 return PollFrame::Frame(Arc::clone(frame));
             }
+        } else {
+            // Ring was drained to 0 frames (e.g. closed-stream cap eviction), yet cursor.next_seq < entry.next_seq:
+            // frames were lost before this slow reader consumed them -> MUST report GapUnrecoverable, NEVER Closed!
+            if let Some((snap_seq, snap_frame)) = &entry.snapshot {
+                if *snap_seq == cursor.next_seq {
+                    cursor.next_seq = snap_seq.saturating_add(1);
+                    return PollFrame::Frame(Arc::clone(snap_frame));
+                }
+            }
+            cursor.detached.store(true, Ordering::Relaxed);
+            self.total_gaps.fetch_add(1, Ordering::Relaxed);
+            return PollFrame::GapUnrecoverable {
+                expected_seq: cursor.next_seq,
+                oldest_available: entry.next_seq,
+            };
         }
 
         if entry.closed {
@@ -705,6 +776,8 @@ impl StreamRouter {
                     entry.closed = true;
                     entry.closed_at = Some(Instant::now());
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
+                    self.closed_streams_count.fetch_add(1, Ordering::Relaxed);
+                    self.evict_backoff_until_ms.store(0, Ordering::Relaxed);
                 }
                 let wakers = entry.wake_subscribers();
                 (Some(Arc::clone(&entry.notify)), wakers)
@@ -728,6 +801,8 @@ impl StreamRouter {
             if let Some(mut e) = shard.remove(stream_id) {
                 if !e.closed {
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
+                } else {
+                    self.closed_streams_count.fetch_sub(1, Ordering::Relaxed);
                 }
                 let wakers = e.wake_subscribers();
                 (Some(e.notify), wakers)
@@ -745,6 +820,9 @@ impl StreamRouter {
 
     /// Periodic garbage collection for closed streams older than `max_age` (prevents closed-stream RSS retention).
     pub fn purge_closed_streams(&self, max_age: Duration) -> usize {
+        if self.closed_streams_count.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
         let now = Instant::now();
         let mut purged = 0usize;
         let mut wake_all = Vec::new();
@@ -761,6 +839,7 @@ impl StreamRouter {
                 .collect();
             for sid in to_remove {
                 if let Some(mut e) = shard.remove(&sid) {
+                    self.closed_streams_count.fetch_sub(1, Ordering::Relaxed);
                     wake_all.extend(e.wake_subscribers());
                     purged += 1;
                 }

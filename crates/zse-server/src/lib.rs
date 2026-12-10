@@ -156,9 +156,15 @@ impl AppState {
             });
         }
 
-        // Periodic GC: purge closed streams past replay TTL, prune expired idempotency keys & fences
+        // Periodic GC: purge closed streams past replay TTL, prune expired idempotency keys & idle fences
         let gc_state = Arc::clone(self);
-        let gc_interval_secs = (self.config.limits.replay_ttl_secs / 2).clamp(1, 30);
+        let gc_interval_secs = if self.config.privacy_disable_replay {
+            1
+        } else if self.config.limits.replay_ttl_secs == 0 {
+            30
+        } else {
+            (self.config.limits.replay_ttl_secs / 2).clamp(1, 30)
+        };
         let mut drain_rx = self.drain_tx.subscribe();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(gc_interval_secs));
@@ -166,14 +172,41 @@ impl AppState {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let max_age = Duration::from_secs(
-                            gc_state.config.limits.replay_ttl_secs.max(1),
-                        );
+                        let max_age = if gc_state.config.privacy_disable_replay {
+                            Duration::from_secs(1)
+                        } else if gc_state.config.limits.replay_ttl_secs == 0 {
+                            Duration::from_secs(60)
+                        } else {
+                            Duration::from_secs(gc_state.config.limits.replay_ttl_secs)
+                        };
                         gc_state.router.purge_closed_streams(max_age);
                         gc_state.idempotency.purge_expired();
-                        let fences = gc_state.fences.lock().expect("fences mutex");
-                        for f in fences.values() {
-                            f.prune_bounded(8_192);
+                        let now_ms = now_unix_ms();
+                        let fence_idle_ttl_ms = gc_state
+                            .config
+                            .limits
+                            .idempotency_ttl_secs
+                            .max(60)
+                            .saturating_mul(1_000);
+                        let fence_snapshot: Vec<Arc<RunFence>> = {
+                            let fences = gc_state.fences.lock().expect("fences mutex");
+                            fences.values().cloned().collect()
+                        };
+                        for f in &fence_snapshot {
+                            f.prune_with_liveness(8_192, |sid| {
+                                gc_state.router.is_stream_open(sid)
+                            });
+                        }
+                        drop(fence_snapshot);
+                        let mut fences = gc_state.fences.lock().expect("fences mutex");
+                        fences.retain(|_, f| {
+                            Arc::strong_count(f) > 1
+                                || f.has_pending_hitl()
+                                || f.idle_ms(now_ms) < fence_idle_ttl_ms
+                        });
+                        if fences.capacity() > 256 && fences.len().saturating_mul(4) < fences.capacity() {
+                            let target = fences.len().max(64);
+                            fences.shrink_to(target);
                         }
                     }
                     _ = drain_rx.recv() => break,

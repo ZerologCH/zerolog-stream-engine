@@ -5,6 +5,7 @@
 use crate::auth::now_unix_ms;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use zerolog_stream_protocol::canonical_json_string;
@@ -176,17 +177,20 @@ pub enum HitlResolution {
 struct RunFenceInner {
     cancel_gen: u64,
     cancelled_all: bool,
-    cancelled_streams: HashSet<String>,
-    children_by_parent: HashMap<String, Vec<String>>,
-    last_control_seq: HashMap<String, u64>,
+    monotonic_tick: u64,
+    cancelled_streams: HashMap<String, u64>,
+    closed_streams: HashSet<String>,
+    children_by_parent: HashMap<String, (Vec<String>, u64)>,
+    last_control_seq: HashMap<String, (u64, u64)>,
     pending_hitl: HashMap<String, PendingInteraction>,
-    resolved_hitl: HashSet<String>,
+    resolved_hitl: HashMap<String, u64>,
 }
 
 /// Atomic per-session/root-run fence preventing `abort_all` child-spawn races and HITL TOCTOU.
 pub struct RunFence {
     inner: Mutex<RunFenceInner>,
     cancel_tx: watch::Sender<u64>,
+    last_activity_ms: AtomicU64,
 }
 
 impl RunFence {
@@ -196,14 +200,36 @@ impl RunFence {
             inner: Mutex::new(RunFenceInner {
                 cancel_gen: 0,
                 cancelled_all: false,
-                cancelled_streams: HashSet::new(),
+                monotonic_tick: 0,
+                cancelled_streams: HashMap::new(),
+                closed_streams: HashSet::new(),
                 children_by_parent: HashMap::new(),
                 last_control_seq: HashMap::new(),
                 pending_hitl: HashMap::new(),
-                resolved_hitl: HashSet::new(),
+                resolved_hitl: HashMap::new(),
             }),
             cancel_tx,
+            last_activity_ms: AtomicU64::new(now_unix_ms()),
         })
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_ms.store(now_unix_ms(), Ordering::Relaxed);
+    }
+
+    pub fn idle_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn has_pending_hitl(&self) -> bool {
+        !self.inner.lock().expect("fence").pending_hitl.is_empty()
+    }
+
+    /// Record that a stream has completed/closed so pruning can safely reclaim its historical entries first.
+    pub fn mark_stream_closed(&self, stream_id: &str) {
+        self.touch_activity();
+        let mut g = self.inner.lock().expect("fence");
+        g.closed_streams.insert(stream_id.to_string());
     }
 
     pub fn subscribe_cancel(&self) -> watch::Receiver<u64> {
@@ -217,20 +243,25 @@ impl RunFence {
     /// Atomically register a child stream under `parent_stream_id`, checking `cancel_gen`
     /// so a child spawned concurrently during `cancel`/`abort_all` is rejected immediately!
     pub fn register_child(&self, parent_stream_id: &str, child_stream_id: &str) -> bool {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
-        if g.cancelled_all || g.cancelled_streams.contains(parent_stream_id) {
+        if g.cancelled_all || g.cancelled_streams.contains_key(parent_stream_id) {
             return false;
         }
-        g.children_by_parent
+        g.monotonic_tick += 1;
+        let tick = g.monotonic_tick;
+        let entry = g
+            .children_by_parent
             .entry(parent_stream_id.to_string())
-            .or_default()
-            .push(child_stream_id.to_string());
+            .or_insert_with(|| (Vec::new(), tick));
+        entry.0.push(child_stream_id.to_string());
+        entry.1 = tick;
         true
     }
 
     pub fn is_stream_cancelled(&self, stream_id: &str) -> bool {
         let g = self.inner.lock().expect("fence");
-        g.cancelled_all || g.cancelled_streams.contains(stream_id)
+        g.cancelled_all || g.cancelled_streams.contains_key(stream_id)
     }
 
     /// Cancel a stream (and optionally cascade recursively across all registered children).
@@ -240,14 +271,18 @@ impl RunFence {
         target_stream_id: &str,
         cancel_children: bool,
     ) -> (Vec<String>, u64) {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
         let mut stack = vec![target_stream_id.to_string()];
         let mut affected = Vec::new();
         while let Some(sid) = stack.pop() {
-            if g.cancelled_streams.insert(sid.clone()) {
+            if !g.cancelled_streams.contains_key(&sid) {
+                g.monotonic_tick += 1;
+                let tick = g.monotonic_tick;
+                g.cancelled_streams.insert(sid.clone(), tick);
                 affected.push(sid.clone());
                 if cancel_children {
-                    if let Some(children) = g.children_by_parent.get(&sid) {
+                    if let Some((children, _)) = g.children_by_parent.get(&sid) {
                         for c in children {
                             stack.push(c.clone());
                         }
@@ -265,7 +300,9 @@ impl RunFence {
             .collect();
         for hid in hitl_ids {
             g.pending_hitl.remove(&hid);
-            g.resolved_hitl.insert(hid);
+            g.monotonic_tick += 1;
+            let tick = g.monotonic_tick;
+            g.resolved_hitl.insert(hid, tick);
         }
 
         g.cancel_gen += 1;
@@ -278,11 +315,14 @@ impl RunFence {
 
     /// Atomic kill switch cancelling ALL active and future child registrations in this run fence.
     pub fn abort_all(&self) -> u64 {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
         g.cancelled_all = true;
         g.cancel_gen += 1;
         for hid in g.pending_hitl.keys().cloned().collect::<Vec<_>>() {
-            g.resolved_hitl.insert(hid);
+            g.monotonic_tick += 1;
+            let tick = g.monotonic_tick;
+            g.resolved_hitl.insert(hid, tick);
         }
         g.pending_hitl.clear();
         let gen_val = g.cancel_gen;
@@ -294,23 +334,27 @@ impl RunFence {
 
     /// Monotonic `control_seq` gate for `control.pause` / `control.resume` (ADR-0003).
     pub fn accept_control_seq(&self, target_stream_id: &str, control_seq: u64) -> bool {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
         let last = g
             .last_control_seq
             .get(target_stream_id)
-            .copied()
+            .map(|(seq, _)| *seq)
             .unwrap_or(0);
         if control_seq <= last {
             return false;
         }
+        g.monotonic_tick += 1;
+        let tick = g.monotonic_tick;
         g.last_control_seq
-            .insert(target_stream_id.to_string(), control_seq);
+            .insert(target_stream_id.to_string(), (control_seq, tick));
         true
     }
 
     pub fn register_hitl(&self, req: PendingInteraction) -> bool {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
-        if g.cancelled_all || g.cancelled_streams.contains(&req.stream_id) {
+        if g.cancelled_all || g.cancelled_streams.contains_key(&req.stream_id) {
             return false;
         }
         g.pending_hitl.insert(req.interaction_id.clone(), req);
@@ -332,29 +376,115 @@ impl RunFence {
 
     /// Reset `cancelled_all` latch when starting a brand-new root run on a healthy session.
     pub fn clear_abort_all(&self) {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
         g.cancelled_all = false;
     }
 
-    /// Bound internal historical sets to prevent unbounded growth in long-lived sessions.
+    /// Bound historical sets WITHOUT wiping live parent->child links or active `last_control_seq`!
     pub fn prune_bounded(&self, max_entries: usize) {
+        self.prune_with_liveness(max_entries, |_| true);
+    }
+
+    /// Liveness-aware bounded pruning:
+    /// 1. Always removes closed/cancelled/non-live entries first so active cancel cascades & replay guards stay intact.
+    /// 2. Only trims oldest entries when still over `max_entries` (never `.clear()`s the entire map!).
+    pub fn prune_with_liveness<F>(&self, max_entries: usize, is_live: F)
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut g = self.inner.lock().expect("fence");
-        if g.cancelled_streams.len() > max_entries {
-            g.cancelled_streams.clear();
-            g.cancelled_streams.shrink_to_fit();
+        let RunFenceInner {
+            cancelled_streams,
+            closed_streams,
+            children_by_parent,
+            last_control_seq,
+            resolved_hitl,
+            ..
+        } = &mut *g;
+
+        // 1. Reclaim closed/cancelled/dead children_by_parent entries first (live parents preserved!).
+        children_by_parent.retain(|parent, (children, _)| {
+            let parent_dead = cancelled_streams.contains_key(parent)
+                || closed_streams.contains(parent)
+                || !is_live(parent);
+            if parent_dead {
+                return false;
+            }
+            children.retain(|c| {
+                !cancelled_streams.contains_key(c) && !closed_streams.contains(c) && is_live(c)
+            });
+            !children.is_empty()
+        });
+        // If STILL over cap (e.g., unit test flooding unclosed parents without liveness oracle),
+        // evict ONLY the oldest non-live/excess entries down to max_entries, keeping newest intact.
+        let mut total_children: usize = children_by_parent.values().map(|(v, _)| v.len()).sum();
+        if children_by_parent.len() > max_entries || total_children > max_entries {
+            let mut by_age: Vec<(u64, String, usize)> = children_by_parent
+                .iter()
+                .map(|(k, (v, tick))| (*tick, k.clone(), v.len()))
+                .collect();
+            by_age.sort_unstable_by_key(|(tick, _, _)| *tick);
+            for (_, k, len) in by_age {
+                if children_by_parent.len() <= max_entries && total_children <= max_entries {
+                    break;
+                }
+                if children_by_parent.remove(&k).is_some() {
+                    total_children = total_children.saturating_sub(len);
+                }
+            }
+            if children_by_parent.capacity() > max_entries.saturating_mul(2).max(256) {
+                let target = children_by_parent.len().max(64);
+                children_by_parent.shrink_to(target);
+            }
         }
-        if g.resolved_hitl.len() > max_entries {
-            g.resolved_hitl.clear();
-            g.resolved_hitl.shrink_to_fit();
+
+        // 2. Reclaim dead/closed/cancelled last_control_seq entries first; never wipe live streams!
+        last_control_seq.retain(|sid, _| {
+            !cancelled_streams.contains_key(sid) && !closed_streams.contains(sid) && is_live(sid)
+        });
+        if last_control_seq.len() > max_entries {
+            let mut by_age: Vec<(u64, String)> = last_control_seq
+                .iter()
+                .map(|(k, (_, tick))| (*tick, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(tick, _)| *tick);
+            let remove_n = last_control_seq.len().saturating_sub(max_entries);
+            for (_, k) in by_age.into_iter().take(remove_n) {
+                last_control_seq.remove(&k);
+            }
+            if last_control_seq.capacity() > max_entries.saturating_mul(2).max(256) {
+                let target = last_control_seq.len().max(64);
+                last_control_seq.shrink_to(target);
+            }
         }
-        if g.last_control_seq.len() > max_entries {
-            g.last_control_seq.clear();
-            g.last_control_seq.shrink_to_fit();
+
+        // 3. Trim historical cancelled_streams & resolved_hitl by age down to max_entries (never wipe all).
+        if cancelled_streams.len() > max_entries {
+            let mut by_age: Vec<(u64, String)> = cancelled_streams
+                .iter()
+                .map(|(k, tick)| (*tick, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(tick, _)| *tick);
+            let remove_n = cancelled_streams.len().saturating_sub(max_entries);
+            for (_, k) in by_age.into_iter().take(remove_n) {
+                cancelled_streams.remove(&k);
+            }
         }
-        let total_children: usize = g.children_by_parent.values().map(Vec::len).sum();
-        if g.children_by_parent.len() > max_entries || total_children > max_entries {
-            g.children_by_parent.clear();
-            g.children_by_parent.shrink_to_fit();
+        if resolved_hitl.len() > max_entries {
+            let mut by_age: Vec<(u64, String)> = resolved_hitl
+                .iter()
+                .map(|(k, tick)| (*tick, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(tick, _)| *tick);
+            let remove_n = resolved_hitl.len().saturating_sub(max_entries);
+            for (_, k) in by_age.into_iter().take(remove_n) {
+                resolved_hitl.remove(&k);
+            }
+        }
+        if closed_streams.len() > max_entries {
+            closed_streams.clear();
+            closed_streams.shrink_to(64);
         }
     }
 
@@ -366,21 +496,26 @@ impl RunFence {
         args_sha256: Option<&str>,
         decision: &str,
     ) -> HitlResolution {
+        self.touch_activity();
         let mut g = self.inner.lock().expect("fence");
-        if g.resolved_hitl.contains(interaction_id) {
+        if g.resolved_hitl.contains_key(interaction_id) {
             return HitlResolution::AlreadyResolved;
         }
         let Some(pending) = g.pending_hitl.get(interaction_id).cloned() else {
             return HitlResolution::NotFound;
         };
-        if g.cancelled_all || g.cancelled_streams.contains(&pending.stream_id) {
+        if g.cancelled_all || g.cancelled_streams.contains_key(&pending.stream_id) {
             g.pending_hitl.remove(interaction_id);
-            g.resolved_hitl.insert(interaction_id.to_string());
+            g.monotonic_tick += 1;
+            let tick = g.monotonic_tick;
+            g.resolved_hitl.insert(interaction_id.to_string(), tick);
             return HitlResolution::RunCancelled;
         }
         if now_unix_ms() >= pending.expires_at_ms {
             g.pending_hitl.remove(interaction_id);
-            g.resolved_hitl.insert(interaction_id.to_string());
+            g.monotonic_tick += 1;
+            let tick = g.monotonic_tick;
+            g.resolved_hitl.insert(interaction_id.to_string(), tick);
             return HitlResolution::Resolved {
                 interaction_id: interaction_id.to_string(),
                 outcome: "expired".into(),
@@ -396,7 +531,9 @@ impl RunFence {
             }
         }
         g.pending_hitl.remove(interaction_id);
-        g.resolved_hitl.insert(interaction_id.to_string());
+        g.monotonic_tick += 1;
+        let tick = g.monotonic_tick;
+        g.resolved_hitl.insert(interaction_id.to_string(), tick);
         let outcome = match decision {
             "approve" => "approved",
             "deny" => "denied",

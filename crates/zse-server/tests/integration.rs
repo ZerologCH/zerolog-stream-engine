@@ -452,3 +452,119 @@ async fn ws_auth_revocation_cross_tenant_isolation_resume_and_idempotency() {
     assert_eq!(revoked.payload["reauth_required"], true);
     assert!(fence_a.is_stream_cancelled("s_ws_1"));
 }
+
+#[test]
+fn slow_reader_on_evicted_closed_stream_gets_gap_unrecoverable() {
+    use zse_core::accounting::MemoryAccounting;
+    use zse_core::config::RuntimeLimits;
+    use zse_core::log_router::{PollFrame, StreamRouter};
+
+    let limits = RuntimeLimits {
+        per_tenant_log_bytes: 64 * 1024,
+        global_log_bytes: 256 * 1024,
+        per_stream_log_bytes: 64 * 1024,
+        ..RuntimeLimits::default()
+    };
+    let acc = MemoryAccounting::new();
+    let router = StreamRouter::new(acc, limits, false);
+
+    router
+        .open_stream(StreamMeta {
+            stream_id: "s_done".into(),
+            run_id: "r_1".into(),
+            root_run_id: None,
+            parent_stream_id: None,
+            tenant_id: "t_a".into(),
+            session_id: "sess_1".into(),
+            required_scope: "stream".into(),
+            depth: 0,
+        })
+        .unwrap();
+    let scopes = vec!["stream".to_string()];
+    let mut slow = router.subscribe("s_done", "t_a", "sess_1", &scopes, true).unwrap();
+    let mut fast = router.subscribe("s_done", "t_a", "sess_1", &scopes, true).unwrap();
+    for i in 0..5 {
+        router
+            .publish_payload(
+                "s_done",
+                "text.delta",
+                json!({"message_id": "m1", "text": format!("msg-{i}")}),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    router.close_stream("s_done");
+
+    // Fast reader consumes all 5 frames before eviction
+    for _ in 0..5 {
+        assert!(matches!(router.poll_next(&mut fast), PollFrame::Frame(_)));
+    }
+
+    // Flood a second stream on the same tenant to force closed-stream eviction to 0 frames
+    router
+        .open_stream(StreamMeta {
+            stream_id: "s_hot".into(),
+            run_id: "r_2".into(),
+            root_run_id: None,
+            parent_stream_id: None,
+            tenant_id: "t_a".into(),
+            session_id: "sess_1".into(),
+            required_scope: "stream".into(),
+            depth: 0,
+        })
+        .unwrap();
+    let pad = "x".repeat(400);
+    for _ in 0..400 {
+        router
+            .publish_payload(
+                "s_hot",
+                "text.delta",
+                json!({"message_id": "m2", "text": pad}),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    // Fast reader caught up -> sees clean Closed
+    assert!(matches!(router.poll_next(&mut fast), PollFrame::Closed));
+    // Slow reader missed evicted frames -> MUST get GapUnrecoverable (B1 regression)
+    assert!(matches!(
+        router.poll_next(&mut slow),
+        PollFrame::GapUnrecoverable { expected_seq: 1, oldest_available: 6 }
+    ));
+}
+
+#[test]
+fn fence_pruning_preserves_live_children_and_control_seq() {
+    use zse_core::fence::RunFence;
+
+    let fence = RunFence::new();
+    assert!(fence.register_child("p_live", "c_live"));
+    assert!(fence.accept_control_seq("p_live", 5));
+
+    // Register 50 dead/closed parents + control_seqs exceeding max_entries=16
+    for i in 0..50 {
+        let p = format!("p_dead_{i}");
+        let c = format!("c_dead_{i}");
+        assert!(fence.register_child(&p, &c));
+        assert!(fence.accept_control_seq(&p, 1));
+        fence.mark_stream_closed(&p);
+        fence.mark_stream_closed(&c);
+    }
+
+    // Prune with liveness (or bounded pruning using closed_streams): live parent & control_seq MUST survive!
+    fence.prune_with_liveness(16, |sid| sid == "p_live" || sid == "c_live");
+
+    // Stale control_seq=3 MUST still be rejected
+    assert!(!fence.accept_control_seq("p_live", 3));
+    assert!(fence.accept_control_seq("p_live", 6));
+
+    // Cancel cascade MUST still hit both p_live and c_live
+    let (affected, _) = fence.cancel_stream("p_live", true);
+    assert!(affected.contains(&"p_live".to_string()));
+    assert!(affected.contains(&"c_live".to_string()));
+}
