@@ -158,15 +158,16 @@ impl AppState {
 
         // Periodic GC: purge closed streams past replay TTL, prune expired idempotency keys & fences
         let gc_state = Arc::clone(self);
+        let gc_interval_secs = (self.config.limits.replay_ttl_secs / 2).clamp(1, 30);
         let mut drain_rx = self.drain_tx.subscribe();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            let mut tick = tokio::time::interval(Duration::from_secs(gc_interval_secs));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
                         let max_age = Duration::from_secs(
-                            gc_state.config.limits.replay_ttl_secs.saturating_mul(2).max(10),
+                            gc_state.config.limits.replay_ttl_secs.max(1),
                         );
                         gc_state.router.purge_closed_streams(max_age);
                         gc_state.idempotency.purge_expired();

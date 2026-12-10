@@ -366,10 +366,23 @@ impl StreamRouter {
     }
 
     /// Deterministic per-tenant & global cap eviction:
-    /// 1. Enforces `per_tenant_log_bytes` strictly against the offending tenant only.
-    /// 2. Enforces `global_log_bytes` against the heaviest tenant first (noisy-neighbor isolation).
-    /// 3. Performs at most one bounded pass per threshold so pinned/1-frame rings never stall O(N).
+    /// 1. Always reclaims expired/closed streams FIRST so dead streams NEVER evict live active streams.
+    /// 2. Enforces `per_tenant_log_bytes` strictly against the offending tenant only.
+    /// 3. Enforces `global_log_bytes` against the heaviest tenant first (noisy-neighbor isolation).
+    /// 4. Performs at most one bounded pass per threshold so pinned/1-frame rings never stall O(N).
     fn enforce_memory_caps_if_needed(&self, active_tenant_id: &str) {
+        let over_tenant = self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes;
+        let over_global = self.accounting.global_bytes() >= self.limits.global_log_bytes;
+        if !over_tenant && !over_global {
+            return;
+        }
+
+        // Fast path: reclaim closed streams older than replay_ttl_secs before evicting any live frames.
+        let ttl = Duration::from_secs(self.limits.replay_ttl_secs);
+        if !ttl.is_zero() {
+            let _ = self.purge_closed_streams(ttl);
+        }
+
         if self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes {
             let target_down = (self.limits.per_tenant_log_bytes * 7) / 8;
             self.evict_tenant_until(active_tenant_id, target_down, true);
@@ -381,22 +394,28 @@ impl StreamRouter {
                 self.evict_tenant_until(&heaviest, target_global, false);
             }
             if self.accounting.global_bytes() >= self.limits.global_log_bytes {
-                // Single bounded fallback pass only if heaviest tenant had no more evictable frames
-                for shard_lock in &self.shards {
-                    let mut shard = shard_lock.lock().expect("shard mutex");
-                    for entry in shard.values_mut() {
-                        while entry.ring.len() > 1
-                            && self.accounting.global_bytes() >= self.limits.global_log_bytes
-                        {
-                            if entry.force_evict_oldest().is_some() {
-                                self.total_evicted.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                break;
+                // Single bounded fallback pass (closed streams first, then open streams)
+                for closed_only in [true, false] {
+                    for shard_lock in &self.shards {
+                        let mut shard = shard_lock.lock().expect("shard mutex");
+                        for entry in shard.values_mut() {
+                            if closed_only && !entry.closed {
+                                continue;
+                            }
+                            let min_keep = if entry.closed { 0 } else { 1 };
+                            while entry.ring.len() > min_keep
+                                && self.accounting.global_bytes() >= self.limits.global_log_bytes
+                            {
+                                if entry.force_evict_oldest().is_some() {
+                                    self.total_evicted.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if self.accounting.global_bytes() < target_global {
-                        break;
+                        if self.accounting.global_bytes() < target_global {
+                            return;
+                        }
                     }
                 }
             }
@@ -404,35 +423,42 @@ impl StreamRouter {
     }
 
     fn evict_tenant_until(&self, tenant_id: &str, target_bytes: usize, check_tenant_counter: bool) {
-        for shard_lock in &self.shards {
-            let mut shard = shard_lock.lock().expect("shard mutex");
-            for entry in shard.values_mut() {
-                if entry.meta.tenant_id != tenant_id {
-                    continue;
-                }
-                while entry.ring.len() > 1 {
-                    let current = if check_tenant_counter {
-                        self.accounting.tenant_bytes(tenant_id)
-                    } else {
-                        self.accounting.global_bytes()
-                    };
-                    if current <= target_bytes {
-                        break;
+        // Two-stage pass: drain closed streams first (down to 0 frames), only touching open streams if still over budget.
+        for closed_only in [true, false] {
+            for shard_lock in &self.shards {
+                let mut shard = shard_lock.lock().expect("shard mutex");
+                for entry in shard.values_mut() {
+                    if entry.meta.tenant_id != tenant_id {
+                        continue;
                     }
-                    if entry.force_evict_oldest().is_some() {
-                        self.total_evicted.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        break;
+                    if closed_only && !entry.closed {
+                        continue;
+                    }
+                    let min_keep = if entry.closed { 0 } else { 1 };
+                    while entry.ring.len() > min_keep {
+                        let current = if check_tenant_counter {
+                            self.accounting.tenant_bytes(tenant_id)
+                        } else {
+                            self.accounting.global_bytes()
+                        };
+                        if current <= target_bytes {
+                            break;
+                        }
+                        if entry.force_evict_oldest().is_some() {
+                            self.total_evicted.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
                     }
                 }
-            }
-            let current = if check_tenant_counter {
-                self.accounting.tenant_bytes(tenant_id)
-            } else {
-                self.accounting.global_bytes()
-            };
-            if current <= target_bytes {
-                break;
+                let current = if check_tenant_counter {
+                    self.accounting.tenant_bytes(tenant_id)
+                } else {
+                    self.accounting.global_bytes()
+                };
+                if current <= target_bytes {
+                    return;
+                }
             }
         }
     }
@@ -738,6 +764,10 @@ impl StreamRouter {
                     wake_all.extend(e.wake_subscribers());
                     purged += 1;
                 }
+            }
+            if shard.capacity() > 256 && shard.len().saturating_mul(4) < shard.capacity() {
+                let target_cap = shard.len().max(64);
+                shard.shrink_to(target_cap);
             }
         }
         for w in wake_all {

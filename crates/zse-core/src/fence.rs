@@ -341,15 +341,20 @@ impl RunFence {
         let mut g = self.inner.lock().expect("fence");
         if g.cancelled_streams.len() > max_entries {
             g.cancelled_streams.clear();
+            g.cancelled_streams.shrink_to_fit();
         }
         if g.resolved_hitl.len() > max_entries {
             g.resolved_hitl.clear();
+            g.resolved_hitl.shrink_to_fit();
         }
         if g.last_control_seq.len() > max_entries {
             g.last_control_seq.clear();
+            g.last_control_seq.shrink_to_fit();
         }
-        if g.children_by_parent.len() > max_entries {
+        let total_children: usize = g.children_by_parent.values().map(Vec::len).sum();
+        if g.children_by_parent.len() > max_entries || total_children > max_entries {
             g.children_by_parent.clear();
+            g.children_by_parent.shrink_to_fit();
         }
     }
 
