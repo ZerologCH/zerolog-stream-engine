@@ -24,6 +24,11 @@ pub struct EngineConfig {
     pub allowed_origins: Vec<String>,
     pub allowed_upstream_hosts: Vec<String>,
     pub privacy_disable_replay: bool,
+    /// Opt-in flag to expose `/v1/synthetic/start` for local benchmarks/testing (OFF in production).
+    pub enable_synthetic_routes: bool,
+    /// Automatically heartbeat the local in-memory revocation feed (true for standalone single-node;
+    /// set false when wired to an external cluster revocation feed so staleness fails closed).
+    pub enable_local_revocation_heartbeat: bool,
     pub limits: RuntimeLimits,
     pub timeouts: TimeoutConfig,
     pub budgets: BudgetConfig,
@@ -137,6 +142,8 @@ impl Default for EngineConfig {
                 "openrouter.ai".into(),
             ],
             privacy_disable_replay: false,
+            enable_synthetic_routes: false,
+            enable_local_revocation_heartbeat: true,
             limits: RuntimeLimits::default(),
             timeouts: TimeoutConfig::default(),
             budgets: BudgetConfig::default(),
@@ -159,8 +166,20 @@ impl EngineConfig {
                 .parse()
                 .map_err(|e| ConfigError::Invalid(format!("ZSE_BIND_ADDR: {e}")))?;
         }
+        if let Ok(addr) = std::env::var("ZSE_OPS_BIND_ADDR") {
+            self.ops_bind_addr = Some(
+                addr.parse()
+                    .map_err(|e| ConfigError::Invalid(format!("ZSE_OPS_BIND_ADDR: {e}")))?,
+            );
+        }
         if let Ok(v) = std::env::var("ZSE_PRIVACY_DISABLE_REPLAY") {
             self.privacy_disable_replay = matches!(v.as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = std::env::var("ZSE_ENABLE_SYNTHETIC_ROUTES") {
+            self.enable_synthetic_routes = matches!(v.as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = std::env::var("ZSE_LOCAL_REVOCATION_HEARTBEAT") {
+            self.enable_local_revocation_heartbeat = matches!(v.as_str(), "1" | "true" | "yes");
         }
         if let Ok(v) = std::env::var("ZSE_GLOBAL_LOG_BYTES") {
             self.limits.global_log_bytes = v
@@ -184,6 +203,19 @@ impl EngineConfig {
         if self.limits.global_log_bytes < self.limits.per_stream_log_bytes {
             return Err(ConfigError::Invalid(
                 "global_log_bytes must be >= per_stream_log_bytes".into(),
+            ));
+        }
+        if self.limits.per_tenant_log_bytes < self.limits.per_stream_log_bytes
+            || self.limits.per_tenant_log_bytes > self.limits.global_log_bytes
+        {
+            return Err(ConfigError::Invalid(
+                "per_tenant_log_bytes must be within per_stream_log_bytes..=global_log_bytes"
+                    .into(),
+            ));
+        }
+        if self.limits.max_connections == 0 || self.limits.max_connections_per_tenant == 0 {
+            return Err(ConfigError::Invalid(
+                "max_connections and max_connections_per_tenant must be >= 1".into(),
             ));
         }
         if self.limits.heartbeat_ms < 1_000 || self.limits.heartbeat_ms > 60_000 {

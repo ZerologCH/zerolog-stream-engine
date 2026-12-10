@@ -52,6 +52,83 @@ impl IdempotencyStore {
         s
     }
 
+    /// Check idempotency key WITHOUT prematurely caching an unexecuted response.
+    /// Returns `Fresh`, `Cached(ack_json)`, `Conflict`, or `CapacityExceeded`.
+    pub fn check(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        key: &str,
+        event_type: &str,
+        payload: &serde_json::Value,
+    ) -> IdempotencyCheck {
+        let now = now_unix_ms();
+        let hash = Self::canonical_payload_hash(payload);
+        let mut guard = self.sessions.lock().expect("idem mutex");
+        let Some(map) = guard.get_mut(&(tenant_id.to_string(), session_id.to_string())) else {
+            return IdempotencyCheck::Fresh;
+        };
+        if let Some(existing) = map.get(key) {
+            if existing.expires_at_ms > now {
+                if existing.event_type == event_type && existing.payload_sha256 == hash {
+                    return IdempotencyCheck::Cached(existing.cached_ack_json.clone());
+                }
+                return IdempotencyCheck::Conflict;
+            }
+            map.remove(key);
+        }
+        if map.len() >= self.max_keys_per_session {
+            map.retain(|_, rec| rec.expires_at_ms > now);
+            if map.len() >= self.max_keys_per_session {
+                return IdempotencyCheck::CapacityExceeded;
+            }
+        }
+        IdempotencyCheck::Fresh
+    }
+
+    /// Commit the REAL post-execution response under `(tenant_id, session_id, key)`.
+    pub fn record(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        key: &str,
+        event_type: &str,
+        payload: &serde_json::Value,
+        ack_json: &str,
+    ) {
+        let now = now_unix_ms();
+        let hash = Self::canonical_payload_hash(payload);
+        let mut guard = self.sessions.lock().expect("idem mutex");
+        let map = guard
+            .entry((tenant_id.to_string(), session_id.to_string()))
+            .or_default();
+        if map.len() >= self.max_keys_per_session {
+            map.retain(|_, rec| rec.expires_at_ms > now);
+        }
+        if map.len() < self.max_keys_per_session {
+            map.insert(
+                key.to_string(),
+                IdemRecord {
+                    event_type: event_type.to_string(),
+                    payload_sha256: hash,
+                    cached_ack_json: ack_json.to_string(),
+                    expires_at_ms: now.saturating_add(self.ttl_ms),
+                },
+            );
+        }
+    }
+
+    /// Periodic GC pruning expired idempotency records and empty session buckets.
+    pub fn purge_expired(&self) {
+        let now = now_unix_ms();
+        let mut guard = self.sessions.lock().expect("idem mutex");
+        guard.retain(|_, map| {
+            map.retain(|_, rec| rec.expires_at_ms > now);
+            !map.is_empty()
+        });
+    }
+
+    /// Legacy convenience wrapper kept for tests (checks & records atomically when result is deterministic).
     pub fn check_or_record(
         &self,
         tenant_id: &str,
@@ -61,34 +138,11 @@ impl IdempotencyStore {
         payload: &serde_json::Value,
         ack_json: &str,
     ) -> IdempotencyCheck {
-        let now = now_unix_ms();
-        let hash = Self::canonical_payload_hash(payload);
-        let mut guard = self.sessions.lock().expect("idem mutex");
-        let map = guard
-            .entry((tenant_id.to_string(), session_id.to_string()))
-            .or_default();
-        // Purge ONLY genuinely expired entries; NEVER evict live retry-window keys!
-        map.retain(|_, rec| rec.expires_at_ms > now);
-
-        if let Some(existing) = map.get(key) {
-            if existing.event_type == event_type && existing.payload_sha256 == hash {
-                return IdempotencyCheck::Cached(existing.cached_ack_json.clone());
-            }
-            return IdempotencyCheck::Conflict;
+        let res = self.check(tenant_id, session_id, key, event_type, payload);
+        if res == IdempotencyCheck::Fresh {
+            self.record(tenant_id, session_id, key, event_type, payload, ack_json);
         }
-        if map.len() >= self.max_keys_per_session {
-            return IdempotencyCheck::CapacityExceeded;
-        }
-        map.insert(
-            key.to_string(),
-            IdemRecord {
-                event_type: event_type.to_string(),
-                payload_sha256: hash,
-                cached_ack_json: ack_json.to_string(),
-                expires_at_ms: now.saturating_add(self.ttl_ms),
-            },
-        );
-        IdempotencyCheck::Fresh
+        res
     }
 }
 
@@ -266,6 +320,37 @@ impl RunFence {
     pub fn is_waiting_for_input(&self, stream_id: &str) -> bool {
         let g = self.inner.lock().expect("fence");
         g.pending_hitl.values().any(|h| h.stream_id == stream_id)
+    }
+
+    /// Look up the owning stream_id of a pending interaction (prevents cross-stream HITL injection!).
+    pub fn pending_hitl_stream(&self, interaction_id: &str) -> Option<String> {
+        let g = self.inner.lock().expect("fence");
+        g.pending_hitl
+            .get(interaction_id)
+            .map(|p| p.stream_id.clone())
+    }
+
+    /// Reset `cancelled_all` latch when starting a brand-new root run on a healthy session.
+    pub fn clear_abort_all(&self) {
+        let mut g = self.inner.lock().expect("fence");
+        g.cancelled_all = false;
+    }
+
+    /// Bound internal historical sets to prevent unbounded growth in long-lived sessions.
+    pub fn prune_bounded(&self, max_entries: usize) {
+        let mut g = self.inner.lock().expect("fence");
+        if g.cancelled_streams.len() > max_entries {
+            g.cancelled_streams.clear();
+        }
+        if g.resolved_hitl.len() > max_entries {
+            g.resolved_hitl.clear();
+        }
+        if g.last_control_seq.len() > max_entries {
+            g.last_control_seq.clear();
+        }
+        if g.children_by_parent.len() > max_entries {
+            g.children_by_parent.clear();
+        }
     }
 
     /// Single serialized winner for HITL response vs timeout vs cancel (ADR-0003 / T-15).

@@ -39,6 +39,7 @@ struct StreamEntry {
     epoch: u64,
     next_seq: u64,
     closed: bool,
+    closed_at: Option<Instant>,
     ring: VecDeque<Arc<TrackedFrame>>,
     ring_bytes: usize,
     snapshot: Option<(u64, Arc<TrackedFrame>)>,
@@ -183,14 +184,21 @@ impl StreamRouter {
         }
         let idx = self.shard_idx(&meta.stream_id);
         let mut shard = self.shards[idx].lock().expect("shard mutex");
-        if shard.contains_key(&meta.stream_id) {
-            return Ok(shard[&meta.stream_id].epoch);
+        if let Some(existing) = shard.get(&meta.stream_id) {
+            // Strict cross-tenant/session isolation: NEVER allow another owner to hijack an existing stream!
+            if existing.meta.tenant_id != meta.tenant_id
+                || existing.meta.session_id != meta.session_id
+            {
+                return Err("stream_owner_mismatch");
+            }
+            return Ok(existing.epoch);
         }
         let entry = StreamEntry {
             meta: meta.clone(),
             epoch: 1,
             next_seq: 1,
             closed: false,
+            closed_at: None,
             ring: VecDeque::new(),
             ring_bytes: 0,
             snapshot: None,
@@ -200,6 +208,54 @@ impl StreamRouter {
         shard.insert(meta.stream_id, entry);
         self.active_streams_count.fetch_add(1, Ordering::Relaxed);
         Ok(1)
+    }
+
+    /// Verify that `stream_id` exists and belongs to `(tenant_id, session_id)` (B1/B3 ownership guard).
+    pub fn assert_stream_owner(
+        &self,
+        stream_id: &str,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> bool {
+        let idx = self.shard_idx(stream_id);
+        let shard = self.shards[idx].lock().expect("shard mutex");
+        shard
+            .get(stream_id)
+            .is_some_and(|e| e.meta.tenant_id == tenant_id && e.meta.session_id == session_id)
+    }
+
+    /// Count active (non-closed) streams owned by a session (cumulative session quota check).
+    pub fn session_active_stream_count(&self, tenant_id: &str, session_id: &str) -> usize {
+        let mut count = 0usize;
+        for shard_lock in &self.shards {
+            let shard = shard_lock.lock().expect("shard mutex");
+            for entry in shard.values() {
+                if !entry.closed
+                    && entry.meta.tenant_id == tenant_id
+                    && entry.meta.session_id == session_id
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Return all active stream IDs owned by `(tenant_id, session_id)` (for atomic `abort_all`).
+    pub fn session_active_streams(&self, tenant_id: &str, session_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for shard_lock in &self.shards {
+            let shard = shard_lock.lock().expect("shard mutex");
+            for entry in shard.values() {
+                if !entry.closed
+                    && entry.meta.tenant_id == tenant_id
+                    && entry.meta.session_id == session_id
+                {
+                    out.push(entry.meta.stream_id.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Publish a normalized ZSP payload to a logical stream.
@@ -214,11 +270,8 @@ impl StreamRouter {
         tool_call_id: Option<String>,
         traceparent: Option<String>,
     ) -> Result<Arc<TrackedFrame>, String> {
-        // 1. Enforce tenant / global cap proactively BEFORE inserting (never wait under lock!)
-        self.enforce_memory_caps_if_needed();
-
         let idx = self.shard_idx(stream_id);
-        let (frame, notify, wakers) = {
+        let (frame, tenant_id_for_cap, notify, wakers) = {
             let mut shard = self.shards[idx].lock().expect("shard mutex");
             let entry = shard
                 .get_mut(stream_id)
@@ -270,29 +323,39 @@ impl StreamRouter {
             entry.ring_bytes += tracked.wire_len();
             entry.ring.push_back(Arc::clone(&tracked));
 
-            if event_type == "state.snapshot" {
+            // Strict zero-retention privacy mode: NEVER cache replay snapshots and drop prior frames!
+            if !self.privacy_disable_replay && event_type == "state.snapshot" {
                 entry.snapshot = Some((seq, Arc::clone(&tracked)));
             }
 
-            let ttl = if self.privacy_disable_replay {
-                Duration::from_secs(0)
+            let evicted = if self.privacy_disable_replay {
+                let mut ev = 0usize;
+                while entry.ring.len() > 1 {
+                    if entry.force_evict_oldest().is_some() {
+                        ev += 1;
+                    }
+                }
+                ev
             } else {
-                Duration::from_secs(self.limits.replay_ttl_secs)
+                let ttl = Duration::from_secs(self.limits.replay_ttl_secs);
+                entry.evict_expired_and_oversized(self.limits.per_stream_log_bytes, ttl)
             };
-            let cap = if self.privacy_disable_replay {
-                self.limits.max_frame_bytes * 2
-            } else {
-                self.limits.per_stream_log_bytes
-            };
-            let evicted = entry.evict_expired_and_oversized(cap, ttl);
             if evicted > 0 {
                 self.total_evicted
                     .fetch_add(evicted as u64, Ordering::Relaxed);
             }
 
             let wakers = entry.wake_subscribers();
-            (tracked, Arc::clone(&entry.notify), wakers)
+            (
+                tracked,
+                entry.meta.tenant_id.clone(),
+                Arc::clone(&entry.notify),
+                wakers,
+            )
         };
+
+        // Enforce per-tenant AND global memory caps outside shard lock (never wait under lock!)
+        self.enforce_memory_caps_if_needed(&tenant_id_for_cap);
 
         self.total_published.fetch_add(1, Ordering::Relaxed);
         notify.notify_waiters();
@@ -302,40 +365,76 @@ impl StreamRouter {
         Ok(frame)
     }
 
-    /// Deterministic global & per-tenant cap eviction: evicts oldest frames from the heaviest
-    /// over-quota tenant without holding any cross-shard lock or blocking producers.
-    fn enforce_memory_caps_if_needed(&self) {
-        if self.accounting.global_bytes() < self.limits.global_log_bytes {
-            return;
+    /// Deterministic per-tenant & global cap eviction:
+    /// 1. Enforces `per_tenant_log_bytes` strictly against the offending tenant only.
+    /// 2. Enforces `global_log_bytes` against the heaviest tenant first (noisy-neighbor isolation).
+    /// 3. Performs at most one bounded pass per threshold so pinned/1-frame rings never stall O(N).
+    fn enforce_memory_caps_if_needed(&self, active_tenant_id: &str) {
+        if self.accounting.tenant_bytes(active_tenant_id) >= self.limits.per_tenant_log_bytes {
+            let target_down = (self.limits.per_tenant_log_bytes * 7) / 8;
+            self.evict_tenant_until(active_tenant_id, target_down, true);
         }
-        let target_tenant = self.accounting.heaviest_tenant().map(|(t, _)| t);
-        let mut reclaimed = 0usize;
+
+        if self.accounting.global_bytes() >= self.limits.global_log_bytes {
+            let target_global = (self.limits.global_log_bytes * 7) / 8;
+            if let Some((heaviest, _)) = self.accounting.heaviest_tenant() {
+                self.evict_tenant_until(&heaviest, target_global, false);
+            }
+            if self.accounting.global_bytes() >= self.limits.global_log_bytes {
+                // Single bounded fallback pass only if heaviest tenant had no more evictable frames
+                for shard_lock in &self.shards {
+                    let mut shard = shard_lock.lock().expect("shard mutex");
+                    for entry in shard.values_mut() {
+                        while entry.ring.len() > 1
+                            && self.accounting.global_bytes() >= self.limits.global_log_bytes
+                        {
+                            if entry.force_evict_oldest().is_some() {
+                                self.total_evicted.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if self.accounting.global_bytes() < target_global {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn evict_tenant_until(&self, tenant_id: &str, target_bytes: usize, check_tenant_counter: bool) {
         for shard_lock in &self.shards {
             let mut shard = shard_lock.lock().expect("shard mutex");
             for entry in shard.values_mut() {
-                if let Some(ref tt) = target_tenant {
-                    if &entry.meta.tenant_id != tt
-                        && self.accounting.global_bytes() < self.limits.global_log_bytes
-                    {
-                        continue;
-                    }
+                if entry.meta.tenant_id != tenant_id {
+                    continue;
                 }
-                while entry.ring.len() > 1
-                    && self.accounting.global_bytes() >= self.limits.global_log_bytes
-                {
-                    if let Some(freed) = entry.force_evict_oldest() {
-                        reclaimed += freed;
+                while entry.ring.len() > 1 {
+                    let current = if check_tenant_counter {
+                        self.accounting.tenant_bytes(tenant_id)
+                    } else {
+                        self.accounting.global_bytes()
+                    };
+                    if current <= target_bytes {
+                        break;
+                    }
+                    if entry.force_evict_oldest().is_some() {
                         self.total_evicted.fetch_add(1, Ordering::Relaxed);
                     } else {
                         break;
                     }
                 }
             }
-            if self.accounting.global_bytes() < (self.limits.global_log_bytes * 7) / 8 {
+            let current = if check_tenant_counter {
+                self.accounting.tenant_bytes(tenant_id)
+            } else {
+                self.accounting.global_bytes()
+            };
+            if current <= target_bytes {
                 break;
             }
         }
-        let _ = reclaimed;
     }
 
     /// Register a connection-level `Notify` waker on a subscribed stream for event-driven wakeup.
@@ -376,7 +475,8 @@ impl StreamRouter {
         {
             return None;
         }
-        let next_seq = if from_beginning {
+        // In zero-retention privacy mode, NEVER replay historical frames on subscribe!
+        let next_seq = if from_beginning && !self.privacy_disable_replay {
             entry.oldest_seq().unwrap_or(entry.next_seq)
         } else {
             entry.next_seq
@@ -417,12 +517,41 @@ impl StreamRouter {
             return (ResumeDecision::PolicyBlocked, None);
         }
 
+        if self.privacy_disable_replay {
+            // Strict zero-retention mode: no replay and no cached snapshot fallback!
+            self.total_gaps.fetch_add(1, Ordering::Relaxed);
+            return (ResumeDecision::GapUnrecoverable, None);
+        }
+
         let needed_seq = last_applied_seq.saturating_add(1);
         let latest = entry.latest_seq();
 
-        if !self.privacy_disable_replay && requested_epoch == entry.epoch {
-            if needed_seq > latest {
-                // Already caught up to live tail!
+        if requested_epoch == entry.epoch {
+            // Cursor ahead of server tail (e.g., server restart or invalid cursor) -> Gap, NEVER caught-up!
+            if last_applied_seq > latest {
+                if let Some((snap_seq, _)) = &entry.snapshot {
+                    let cur = SubscriberCursor {
+                        stream_id: stream_id.to_string(),
+                        tenant_id: tenant_id.to_string(),
+                        epoch: entry.epoch,
+                        next_seq: *snap_seq,
+                        notify: Arc::clone(&entry.notify),
+                        detached: AtomicBool::new(false),
+                    };
+                    return (
+                        ResumeDecision::Snapshot {
+                            epoch: entry.epoch,
+                            snapshot_seq: *snap_seq,
+                        },
+                        Some(cur),
+                    );
+                }
+                self.total_gaps.fetch_add(1, Ordering::Relaxed);
+                return (ResumeDecision::GapUnrecoverable, None);
+            }
+
+            if last_applied_seq == latest {
+                // Exactly caught up to live tail!
                 let cur = SubscriberCursor {
                     stream_id: stream_id.to_string(),
                     tenant_id: tenant_id.to_string(),
@@ -434,7 +563,7 @@ impl StreamRouter {
                 return (
                     ResumeDecision::Replayed {
                         epoch: entry.epoch,
-                        from_seq: entry.next_seq,
+                        from_seq: latest,
                         to_seq: latest,
                     },
                     Some(cur),
@@ -543,38 +672,78 @@ impl StreamRouter {
 
     pub fn close_stream(&self, stream_id: &str) {
         let idx = self.shard_idx(stream_id);
-        let notify = {
+        let (notify, wakers) = {
             let mut shard = self.shards[idx].lock().expect("shard mutex");
             if let Some(entry) = shard.get_mut(stream_id) {
                 if !entry.closed {
                     entry.closed = true;
+                    entry.closed_at = Some(Instant::now());
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
                 }
-                Some(Arc::clone(&entry.notify))
+                let wakers = entry.wake_subscribers();
+                (Some(Arc::clone(&entry.notify)), wakers)
             } else {
-                None
+                (None, Vec::new())
             }
         };
         if let Some(n) = notify {
             n.notify_waiters();
+        }
+        for w in wakers {
+            w.notify_one();
         }
     }
 
     /// Release stream ring memory completely on teardown / privacy wipe (Threat T-11).
     pub fn purge_stream(&self, stream_id: &str) {
         let idx = self.shard_idx(stream_id);
-        let notify = {
+        let (notify, wakers) = {
             let mut shard = self.shards[idx].lock().expect("shard mutex");
-            shard.remove(stream_id).map(|e| {
+            if let Some(mut e) = shard.remove(stream_id) {
                 if !e.closed {
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
                 }
-                e.notify
-            })
+                let wakers = e.wake_subscribers();
+                (Some(e.notify), wakers)
+            } else {
+                (None, Vec::new())
+            }
         };
         if let Some(n) = notify {
             n.notify_waiters();
         }
+        for w in wakers {
+            w.notify_one();
+        }
+    }
+
+    /// Periodic garbage collection for closed streams older than `max_age` (prevents closed-stream RSS retention).
+    pub fn purge_closed_streams(&self, max_age: Duration) -> usize {
+        let now = Instant::now();
+        let mut purged = 0usize;
+        let mut wake_all = Vec::new();
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().expect("shard mutex");
+            let to_remove: Vec<String> = shard
+                .iter()
+                .filter(|(_, e)| {
+                    e.closed
+                        && e.closed_at
+                            .is_some_and(|t| now.duration_since(t) >= max_age)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for sid in to_remove {
+                if let Some(mut e) = shard.remove(&sid) {
+                    wake_all.extend(e.wake_subscribers());
+                    purged += 1;
+                }
+            }
+        }
+        for w in wake_all {
+            w.notify_one();
+        }
+        purged
     }
 
     /// Return stream IDs owned by a given `(tenant_id, session_id)` whose required scope

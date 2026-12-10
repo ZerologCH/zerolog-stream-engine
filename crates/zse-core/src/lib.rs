@@ -26,9 +26,10 @@ mod tests {
     };
     use crate::log_router::{PollFrame, ResumeDecision, StreamMeta, StreamRouter};
     use crate::normalizer::{
-        normalize_anthropic_event, normalize_gemini_chunk, normalize_openai_chat_chunk,
-        normalize_openai_responses_event, BudgetVerdict, LiveBudgetGuard, PtyCoalescer,
-        StreamingThinkParser, ThinkSegment,
+        normalize_anthropic_event, normalize_anthropic_event_stateful, normalize_gemini_chunk,
+        normalize_openai_chat_chunk, normalize_openai_chat_chunk_stateful,
+        normalize_openai_responses_event, BudgetVerdict, LiveBudgetGuard, ProviderStreamState,
+        PtyCoalescer, StreamingThinkParser, ThinkSegment,
     };
     use crate::scheduler::{compute_fairness, ConnectionScheduler, ScheduledItem};
     use crate::ssrf::{is_ip_forbidden, validate_and_pin_upstream, SsrfError};
@@ -515,5 +516,190 @@ mod tests {
             0,
         );
         assert_eq!(denied, ResumeDecision::PolicyBlocked);
+
+        // Resume past tail (last_applied_seq > latest) MUST return GapUnrecoverable, NOT caught up!
+        let (past_tail, cur_none) =
+            router.resume_stream("s_res", "t_1", "sess_1", &["stream:read".into()], 1, 99);
+        assert_eq!(past_tail, ResumeDecision::GapUnrecoverable);
+        assert!(cur_none.is_none());
+    }
+
+    #[tokio::test]
+    async fn review_hardening_ownership_privacy_normalizer_and_hex_safety() {
+        // 1. hex_decode never panics on non-ASCII UTF-8 input
+        let rev = RevocationStore::new(30);
+        let auth = AuthService::new(b"test-signing-key-for-unit-tests-32b".to_vec(), rev);
+        assert_eq!(
+            auth.verify_session_token("a€.00").unwrap_err(),
+            AuthError::MalformedToken
+        );
+
+        // 2. open_stream denies cross-tenant/session hijack on existing stream_id
+        let acc = MemoryAccounting::new();
+        let router = StreamRouter::new(acc.clone(), RuntimeLimits::default(), true);
+        router
+            .open_stream(StreamMeta {
+                stream_id: "s_priv".into(),
+                run_id: "r_1".into(),
+                root_run_id: None,
+                parent_stream_id: None,
+                tenant_id: "t_victim".into(),
+                session_id: "sess_v".into(),
+                required_scope: "stream:read".into(),
+                depth: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            router
+                .open_stream(StreamMeta {
+                    stream_id: "s_priv".into(),
+                    run_id: "r_evil".into(),
+                    root_run_id: None,
+                    parent_stream_id: None,
+                    tenant_id: "t_evil".into(),
+                    session_id: "sess_e".into(),
+                    required_scope: "stream:read".into(),
+                    depth: 0,
+                })
+                .unwrap_err(),
+            "stream_owner_mismatch"
+        );
+
+        // 3. privacy_disable_replay=true: zero replay on subscribe AND zero snapshot resume
+        router
+            .publish_payload(
+                "s_priv",
+                "state.snapshot",
+                json!({"snapshot_seq":"1","state":{"secret":"x"}}),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut live_cur = router
+            .subscribe(
+                "s_priv",
+                "t_victim",
+                "sess_v",
+                &["stream:read".into()],
+                true,
+            )
+            .unwrap();
+        // Must NOT replay the already-published snapshot!
+        assert!(matches!(router.poll_next(&mut live_cur), PollFrame::Empty));
+        let (priv_res, _) = router.resume_stream(
+            "s_priv",
+            "t_victim",
+            "sess_v",
+            &["stream:read".into()],
+            1,
+            0,
+        );
+        assert_eq!(priv_res, ResumeDecision::GapUnrecoverable);
+
+        // 4. Nested <think> stays quarantined fail-closed (T-25)
+        let mut tp = StreamingThinkParser::new();
+        let mut txt = String::new();
+        let mut rsn = String::new();
+        for seg in tp.push("<think>a<think>b</think>c</think>d") {
+            match seg {
+                ThinkSegment::Text(t) => txt.push_str(&t),
+                ThinkSegment::Reasoning(r) => rsn.push_str(&r),
+            }
+        }
+        assert_eq!(txt, "d");
+        assert_eq!(rsn, "abc");
+
+        // 5. OpenAI stateful: content + finish_reason in same chunk & tool_calls index correlation
+        let mut oai_state = ProviderStreamState::new(true);
+        let evs = normalize_openai_chat_chunk_stateful(
+            r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+            "m_1",
+            &mut oai_state,
+        );
+        assert!(evs.iter().any(|e| e.event_type == "text.delta"));
+        assert!(evs.iter().any(|e| e.event_type == "message.end"));
+
+        let mut tc_state = ProviderStreamState::new(false);
+        let _ = normalize_openai_chat_chunk_stateful(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","function":{"name":"read","arguments":"{\"p\":"}}]}}]}"#,
+            "m_1",
+            &mut tc_state,
+        );
+        let tc2 = normalize_openai_chat_chunk_stateful(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}"#,
+            "m_1",
+            &mut tc_state,
+        );
+        assert_eq!(tc2[0].payload["tool_call_id"], "call_abc");
+
+        // 6. Anthropic stateful: tool_use index -> toolu_id + stop_reason + preserved input_tokens
+        let mut ant = ProviderStreamState::new(false);
+        let _ = normalize_anthropic_event_stateful(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":42,"output_tokens":1}}}"#,
+            "m_1",
+            &mut ant,
+        );
+        let _ = normalize_anthropic_event_stateful(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_99","name":"bash"}}"#,
+            "m_1",
+            &mut ant,
+        );
+        let d = normalize_anthropic_event_stateful(
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            "m_1",
+            &mut ant,
+        );
+        assert_eq!(d[0].payload["tool_call_id"], "toolu_99");
+        let md = normalize_anthropic_event_stateful(
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}"#,
+            "m_1",
+            &mut ant,
+        );
+        assert_eq!(md[0].payload["input_tokens"], 42);
+        let ms = normalize_anthropic_event_stateful(r#"{"type":"message_stop"}"#, "m_1", &mut ant);
+        assert_eq!(ms[0].payload["finish_reason"], "tool_calls");
+
+        // 7. PtyCoalescer split CR across chunks & non-divisor 10-char repetition loop
+        let mut pty = PtyCoalescer::new(4096);
+        assert!(pty.push("99%\r").is_none());
+        assert!(pty.push("100%\n").is_none());
+        let (out, coalesced) = pty.flush().unwrap();
+        assert!(coalesced);
+        assert_eq!(out, "100%\n");
+
+        let mut guard = LiveBudgetGuard::new(BudgetConfig {
+            repetition_window_chars: 64,
+            repetition_max_repeats: 5,
+            ..BudgetConfig::default()
+        });
+        let mut verdict = BudgetVerdict::Ok;
+        for _ in 0..6 {
+            verdict = guard.record_text("ten_chars!");
+            if verdict != BudgetVerdict::Ok {
+                break;
+            }
+        }
+        assert_eq!(verdict, BudgetVerdict::RepetitionLoopDetected);
+
+        // 8. SSRF: allow_loopback_for_local_test MUST still block cloud metadata 169.254.169.254,
+        // and legitimate domain `0xide.com` is NOT flagged as obfuscated IP!
+        assert_eq!(
+            validate_and_pin_upstream(
+                "http://169.254.169.254/latest/meta-data",
+                &["169.254.169.254".into()],
+                true
+            )
+            .await
+            .unwrap_err(),
+            SsrfError::ForbiddenIp("169.254.169.254".parse().unwrap())
+        );
+        // `0xide.com` should reach HostNotAllowed (not ObfuscatedIpLiteral!) when not allowlisted
+        assert_eq!(
+            validate_and_pin_upstream("https://0xide.com/v1", &["api.openai.com".into()], false)
+                .await
+                .unwrap_err(),
+            SsrfError::HostNotAllowed("0xide.com".into())
+        );
     }
 }

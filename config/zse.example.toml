@@ -1,30 +1,37 @@
-# ZeroLog Stream Engine (ZSE) — Example Production Configuration
-# Zero secrets in config files; provide ZSE_SIGNING_SECRET via secure environment / key service.
-
+# ZeroLog Stream Engine (ZSE) — Example Hardened Configuration
 bind_addr = "127.0.0.1:8090"
-# Separate internal/localhost ops listener recommended for /metrics (Threat T-20):
-# ops_bind_addr = "127.0.0.1:9091"
+# Separate internal ops listener for `/metrics`, `/healthz`, `/readyz` (never exposed publicly!)
+ops_bind_addr = "127.0.0.1:9090"
 
+# Exact Origin allowlist (wildcards and same-site sibling origins are rejected!)
 allowed_origins = [
   "http://127.0.0.1:5173",
-  "http://localhost:5173",
+  "http://localhost:5173"
 ]
 
+# SSRF upstream allowlist (Threat T-07)
 allowed_upstream_hosts = [
   "api.openai.com",
   "api.anthropic.com",
   "generativelanguage.googleapis.com",
-  "openrouter.ai",
+  "openrouter.ai"
 ]
 
-# Enable strict no-replay mode (RAM-only immediate release, no resume ring retention)
+# Enable true zero-retention mode (disables replay rings & cached snapshots entirely)
 privacy_disable_replay = false
+
+# NEVER enable synthetic benchmark routes in production!
+enable_synthetic_routes = false
+
+# Standalone single-node mode keeps the local revocation feed fresh;
+# set `false` in multi-node deployments fed by an external revocation bus so staleness fails closed!
+enable_local_revocation_heartbeat = true
 
 [limits]
 max_frame_bytes = 65536
-per_stream_log_bytes = 131072
-per_tenant_log_bytes = 33554432
-global_log_bytes = 67108864
+per_stream_log_bytes = 131072        # 2 x max_frame_bytes (ADR-0005 X2)
+per_tenant_log_bytes = 33554432      # 32 MiB per-tenant hard cap
+global_log_bytes = 67108864          # 64 MiB global bounded log cap
 replay_ttl_secs = 30
 max_connections = 4096
 max_connections_per_tenant = 1024

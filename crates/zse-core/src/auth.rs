@@ -3,7 +3,7 @@
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,41 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 type HmacSha256 = Hmac<Sha256>;
+
+static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generate cryptographically random bytes from the OS CSPRNG (`/dev/urandom` on Unix).
+pub fn os_random_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return buf;
+            }
+        }
+    }
+    // Non-Unix fallback mixing high-resolution monotonic entropy via SHA-256
+    let mut filled = 0usize;
+    while filled < len {
+        let mut h = Sha256::new();
+        h.update(now_unix_ms().to_le_bytes());
+        h.update(ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        let digest = h.finalize();
+        let take = (len - filled).min(digest.len());
+        buf[filled..filled + take].copy_from_slice(&digest[..take]);
+        filled += take;
+    }
+    buf
+}
+
+/// Generate a high-entropy, unguessable identifier (e.g., `conn_<32-hex>`, `rt_<32-hex>`).
+pub fn generate_random_id(prefix: &str, random_bytes: usize) -> String {
+    let bytes = os_random_bytes(random_bytes);
+    format!("{prefix}_{}", hex_encode(&bytes))
+}
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -56,6 +91,16 @@ pub struct SessionClaims {
     pub exp_ms: u64,
 }
 
+impl SessionClaims {
+    pub fn has_scope(&self, required: &str) -> bool {
+        required.is_empty()
+            || self
+                .scopes
+                .iter()
+                .any(|s| s == required || s == "*" || s == "admin")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeTokenClaims {
     pub tenant_id: String,
@@ -84,6 +129,7 @@ pub struct RevocationStore {
     revoked_sessions: Mutex<HashSet<String>>,
     revoked_jtis: Mutex<HashSet<String>>,
     used_resume_jtis: Mutex<HashMap<String, u64>>,
+    resume_gc_counter: AtomicU64,
     revocation_version: AtomicU64,
     last_feed_heartbeat_ms: AtomicU64,
     max_staleness_ms: u64,
@@ -95,6 +141,7 @@ impl RevocationStore {
             revoked_sessions: Mutex::new(HashSet::new()),
             revoked_jtis: Mutex::new(HashSet::new()),
             used_resume_jtis: Mutex::new(HashMap::new()),
+            resume_gc_counter: AtomicU64::new(0),
             revocation_version: AtomicU64::new(1),
             last_feed_heartbeat_ms: AtomicU64::new(now_unix_ms()),
             max_staleness_ms: max_staleness_secs * 1000,
@@ -167,9 +214,13 @@ impl RevocationStore {
         self.check_feed_fresh()?;
         let now = now_unix_ms();
         let mut map = self.used_resume_jtis.lock().expect("used_resume_jtis");
-        map.retain(|_, exp| *exp > now);
-        if map.contains_key(jti) {
-            return Err(AuthError::ResumeTokenReplayed);
+        if self.resume_gc_counter.fetch_add(1, Ordering::Relaxed) % 128 == 0 || map.len() > 8192 {
+            map.retain(|_, exp| *exp > now);
+        }
+        if let Some(&existing_exp) = map.get(jti) {
+            if existing_exp > now {
+                return Err(AuthError::ResumeTokenReplayed);
+            }
         }
         map.insert(jti.to_string(), exp_ms);
         Ok(())
@@ -355,6 +406,10 @@ impl ConnectionAuthState {
         if self.revoked_flag.load(Ordering::Acquire) {
             return Err(AuthError::Revoked);
         }
+        // Capture revocation version BEFORE checks so any concurrent revoke forces a re-check
+        // on the very next write boundary (closes the post-check version-swallow race!).
+        let rev_ver_before = auth_service.revocations().version();
+
         // Re-check revocation INSIDE commit lock so concurrent logout ALWAYS wins!
         if auth_service
             .revocations()
@@ -381,7 +436,7 @@ impl ConnectionAuthState {
         self.expires_at_ms.store(verified.exp_ms, Ordering::Release);
         self.expired_flag.store(false, Ordering::Release);
         self.last_checked_rev_ver
-            .store(auth_service.revocations().version(), Ordering::Release);
+            .store(rev_ver_before, Ordering::Release);
 
         Ok(RefreshOutcome {
             new_auth_gen: guard.auth_gen,
@@ -400,15 +455,25 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-#[allow(clippy::manual_is_multiple_of)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
-        out.push(byte);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }

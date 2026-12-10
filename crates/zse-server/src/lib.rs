@@ -3,6 +3,7 @@
 
 //! ZeroLog Stream Engine (ZSE) HTTP, SSE, and WebSocket Server.
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ORIGIN};
@@ -16,19 +17,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use zerolog_stream_protocol::{
     decode_envelope_str, encode_envelope, negotiate, ClientHello, DecimalU64, Envelope,
     ProtocolLimits, ServerCapabilities,
 };
-use zse_core::accounting::MemoryAccounting;
+use zse_core::accounting::{MemoryAccounting, TrackedFrame};
 use zse_core::auth::{
-    now_unix_ms, AuthError, AuthService, ConnectionAuthState, ResumeTokenClaims, RevocationStore,
-    SessionClaims,
+    generate_random_id, now_unix_ms, AuthError, AuthService, ConnectionAuthState,
+    ResumeTokenClaims, RevocationStore, SessionClaims,
 };
 use zse_core::config::EngineConfig;
 use zse_core::fence::{HitlResolution, IdempotencyCheck, IdempotencyStore, RunFence};
@@ -47,6 +48,46 @@ pub struct ActiveConnectionHandle {
     pub detach_tx: mpsc::Sender<String>,
 }
 
+/// RAII guard guaranteeing atomic global + per-tenant connection slot release and
+/// `connections` registry removal on every possible exit path (fixes B6 / TOCTOU / leaks).
+struct ConnectionSlotGuard {
+    state: Arc<AppState>,
+    tenant_id: String,
+    conn_id: Option<String>,
+}
+
+impl ConnectionSlotGuard {
+    fn attach_conn_id(&mut self, conn_id: String) {
+        self.conn_id = Some(conn_id);
+    }
+}
+
+impl Drop for ConnectionSlotGuard {
+    fn drop(&mut self) {
+        if let Some(ref cid) = self.conn_id {
+            let mut conns = self.state.connections.lock().expect("connections mutex");
+            conns.remove(cid);
+        }
+        {
+            let mut tc = self
+                .state
+                .tenant_connections
+                .lock()
+                .expect("tenant_connections mutex");
+            if let Some(count) = tc.get_mut(&self.tenant_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    tc.remove(&self.tenant_id);
+                }
+            }
+        }
+        self.state
+            .metrics
+            .active_clients
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct AppState {
     pub config: EngineConfig,
     pub accounting: Arc<MemoryAccounting>,
@@ -56,9 +97,10 @@ pub struct AppState {
     pub idempotency: Arc<IdempotencyStore>,
     pub metrics: Arc<EngineMetrics>,
     pub draining: AtomicBool,
-    pub next_conn_id: AtomicU64,
-    pub fences: Mutex<HashMap<String, Arc<RunFence>>>,
+    pub drain_tx: broadcast::Sender<()>,
+    pub fences: Mutex<HashMap<(String, String), Arc<RunFence>>>,
     pub connections: Mutex<HashMap<String, ActiveConnectionHandle>>,
+    pub tenant_connections: Mutex<HashMap<String, usize>>,
 }
 
 impl AppState {
@@ -76,6 +118,7 @@ impl AppState {
             config.limits.idempotency_ttl_secs,
         );
         let metrics = EngineMetrics::new();
+        let (drain_tx, _) = broadcast::channel(16);
 
         Arc::new(Self {
             config,
@@ -86,21 +129,92 @@ impl AppState {
             idempotency,
             metrics,
             draining: AtomicBool::new(false),
-            next_conn_id: AtomicU64::new(1),
+            drain_tx,
             fences: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
+            tenant_connections: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn fence_for_session(&self, session_id: &str) -> Arc<RunFence> {
+    /// Start background revocation feed heartbeat (standalone mode) and periodic state GC.
+    pub fn spawn_background_tasks(self: &Arc<Self>) {
+        if self.config.enable_local_revocation_heartbeat {
+            let rev = self.revocations.clone();
+            let interval_secs = (self.config.limits.max_revocation_feed_staleness_secs / 3).max(1);
+            let mut drain_rx = self.drain_tx.subscribe();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            rev.heartbeat_feed();
+                        }
+                        _ = drain_rx.recv() => break,
+                    }
+                }
+            });
+        }
+
+        // Periodic GC: purge closed streams past replay TTL, prune expired idempotency keys & fences
+        let gc_state = Arc::clone(self);
+        let mut drain_rx = self.drain_tx.subscribe();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let max_age = Duration::from_secs(
+                            gc_state.config.limits.replay_ttl_secs.saturating_mul(2).max(10),
+                        );
+                        gc_state.router.purge_closed_streams(max_age);
+                        gc_state.idempotency.purge_expired();
+                        let fences = gc_state.fences.lock().expect("fences mutex");
+                        for f in fences.values() {
+                            f.prune_bounded(8_192);
+                        }
+                    }
+                    _ = drain_rx.recv() => break,
+                }
+            }
+        });
+    }
+
+    /// Atomically acquire both global and per-tenant connection slots (closes TOCTOU + T-17).
+    fn try_acquire_connection_slot(self: &Arc<Self>, tenant_id: &str) -> Option<ConnectionSlotGuard> {
+        let mut tc = self
+            .tenant_connections
+            .lock()
+            .expect("tenant_connections mutex");
+        let total: usize = tc.values().sum();
+        if total >= self.config.limits.max_connections {
+            return None;
+        }
+        let tenant_cur = tc.get(tenant_id).copied().unwrap_or(0);
+        if tenant_cur >= self.config.limits.max_connections_per_tenant {
+            return None;
+        }
+        tc.insert(tenant_id.to_string(), tenant_cur + 1);
+        self.metrics.active_clients.fetch_add(1, Ordering::Relaxed);
+        Some(ConnectionSlotGuard {
+            state: Arc::clone(self),
+            tenant_id: tenant_id.to_string(),
+            conn_id: None,
+        })
+    }
+
+    /// Per-`(tenant_id, session_id)` RunFence preventing cross-tenant session_id collisions!
+    pub fn fence_for_session(&self, tenant_id: &str, session_id: &str) -> Arc<RunFence> {
         let mut map = self.fences.lock().expect("fences mutex");
-        map.entry(session_id.to_string())
+        map.entry((tenant_id.to_string(), session_id.to_string()))
             .or_insert_with(RunFence::new)
             .clone()
     }
 
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
+        let _ = self.drain_tx.send(());
     }
 
     pub fn server_capabilities(&self) -> ServerCapabilities {
@@ -117,20 +231,49 @@ impl AppState {
             max_heartbeat_ms: 60_000,
         }
     }
+
+    fn mint_initial_resume_token(&self, claims: &SessionClaims, conn_id: &str) -> String {
+        self.auth.mint_resume_token(&ResumeTokenClaims {
+            tenant_id: claims.tenant_id.clone(),
+            session_id: claims.session_id.clone(),
+            subject_id: claims.subject_id.clone(),
+            run_scope_hash: format!("conn:{conn_id}"),
+            jti: generate_random_id("rt", 16),
+            exp_ms: now_unix_ms() + 60_000,
+        })
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_handler))
         .route("/v1/ws", get(ws_handler))
         .route("/v1/stream", post(sse_post_handler).get(sse_get_handler))
         .route("/v1/control", post(control_post_handler))
         .route("/v1/auth/refresh", post(auth_refresh_post_handler))
-        .route("/v1/synthetic/start", post(synthetic_start_handler))
         .route("/v1/compat/ag-ui", get(compat_ag_ui_handler))
-        .route("/v1/compat/vercel", get(compat_vercel_handler))
+        .route("/v1/compat/vercel", get(compat_vercel_handler));
+
+    // Only expose `/metrics` on public listener if no dedicated `ops_bind_addr` is configured
+    if state.config.ops_bind_addr.is_none() {
+        router = router.route("/metrics", get(metrics_handler));
+    }
+
+    // Gate synthetic load-generator endpoint strictly behind explicit opt-in flag (fixes B3!)
+    if state.config.enable_synthetic_routes {
+        router = router.route("/v1/synthetic/start", post(synthetic_start_handler));
+    }
+
+    router.with_state(state)
+}
+
+/// Dedicated internal ops router for `ops_bind_addr` (`/metrics`, `/healthz`, `/readyz`).
+pub fn build_ops_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_handler))
         .with_state(state)
 }
 
@@ -170,11 +313,11 @@ fn authenticate_request(
     headers: &HeaderMap,
     raw_query: &HashMap<String, String>,
     require_csrf_on_origin: bool,
-) -> Result<SessionClaims, (StatusCode, String)> {
+) -> Result<SessionClaims, (StatusCode, &'static str)> {
     if raw_query.contains_key("token") || raw_query.contains_key("access_token") {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Credentials in URL query parameters are forbidden.".into(),
+            "Credentials in URL query parameters are forbidden.",
         ));
     }
 
@@ -190,31 +333,36 @@ fn authenticate_request(
                 .metrics
                 .origin_blocked_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Err((StatusCode::FORBIDDEN, "Origin not allowed.".into()));
+            return Err((StatusCode::FORBIDDEN, "Origin not allowed."));
         }
         if require_csrf_on_origin
             && headers.get("x-zsp-client").and_then(|v| v.to_str().ok()) != Some("1")
         {
-            return Err((StatusCode::FORBIDDEN, "Missing X-ZSP-Client header.".into()));
+            return Err((StatusCode::FORBIDDEN, "Missing X-ZSP-Client header."));
         }
     }
 
-    let auth_hdr = headers
+    let raw_hdr = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing Bearer token.".into()))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing Authorization header."))?;
+    let (scheme, token) = raw_hdr
+        .split_once(' ')
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid Authorization header."))?;
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "Expected Bearer token."));
+    }
 
-    state.auth.verify_session_token(auth_hdr).map_err(|e| {
-        let code = match e {
-            AuthError::RevocationFeedStale => StatusCode::SERVICE_UNAVAILABLE,
-            _ => StatusCode::UNAUTHORIZED,
-        };
-        (code, format!("Auth rejected: {e:?}"))
+    state.auth.verify_session_token(token).map_err(|e| match e {
+        AuthError::RevocationFeedStale => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication service temporarily unavailable.",
+        ),
+        _ => (StatusCode::UNAUTHORIZED, "Authentication rejected."),
     })
 }
 
-fn make_conn_envelope(event_type: &str, payload: Value) -> String {
+fn try_make_conn_envelope(event_type: &str, payload: Value) -> Option<String> {
     let env = Envelope {
         v: 1,
         stream_id: "_conn".into(),
@@ -232,8 +380,16 @@ fn make_conn_envelope(event_type: &str, payload: Value) -> String {
         traceparent: None,
         idempotency_key: None,
     };
-    String::from_utf8(encode_envelope(&env, ProtocolLimits::default()).expect("valid conn env"))
-        .expect("utf8")
+    encode_envelope(&env, ProtocolLimits::default())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+}
+
+fn make_conn_envelope(event_type: &str, payload: Value) -> String {
+    try_make_conn_envelope(event_type, payload).unwrap_or_else(|| {
+        r#"{"v":1,"stream_id":"_conn","run_id":"_conn","epoch":"0","seq":"0","type":"error","payload":{"code":"ZSP_E_INTERNAL","class":"internal_error","retryable":false,"message":"Control envelope encoding failed.","scope":"connection"}}"#
+            .to_string()
+    })
 }
 
 async fn ws_handler(
@@ -249,27 +405,29 @@ async fn ws_handler(
         Ok(c) => c,
         Err((status, msg)) => return (status, msg).into_response(),
     };
-    if state.metrics.active_clients.load(Ordering::Relaxed)
-        >= state.config.limits.max_connections as u64
-    {
+    let Some(slot_guard) = state.try_acquire_connection_slot(&claims.tenant_id) else {
         return (StatusCode::TOO_MANY_REQUESTS, "Max connections reached").into_response();
-    }
+    };
 
     ws.max_message_size(state.config.limits.max_frame_bytes)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state, claims))
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, claims, slot_guard))
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: SessionClaims) {
-    state.metrics.active_clients.fetch_add(1, Ordering::Relaxed);
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    claims: SessionClaims,
+    mut slot_guard: ConnectionSlotGuard,
+) {
     state
         .metrics
         .ws_connections_total
         .fetch_add(1, Ordering::Relaxed);
 
-    let conn_num = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let conn_id = format!("conn_{conn_num}");
+    // Unguessable 128-bit CSPRNG connection_id (closes B2 predictability!)
+    let conn_id = generate_random_id("conn", 16);
     let auth_state = ConnectionAuthState::new(conn_id.clone(), 1, claims.clone());
-    let fence = state.fence_for_session(&claims.session_id);
+    let fence = state.fence_for_session(&claims.tenant_id, &claims.session_id);
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -278,7 +436,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
     let hello_msg = match tokio::time::timeout(hello_timeout, ws_rx.next()).await {
         Ok(Some(Ok(Message::Text(txt)))) => txt,
         _ => {
-            state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+            let _ = ws_tx.send(Message::Close(None)).await;
             return;
         }
     };
@@ -294,7 +452,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
             }),
         );
         let _ = ws_tx.send(Message::Text(err_json.into())).await;
-        state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+        let _ = ws_tx.send(Message::Close(None)).await;
         return;
     }
 
@@ -316,7 +474,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                 }),
             );
             let _ = ws_tx.send(Message::Text(err_json.into())).await;
-            state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+            let _ = ws_tx.send(Message::Close(None)).await;
             return;
         }
     };
@@ -324,7 +482,18 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
     let client_hello: ClientHello = match serde_json::from_value(hello_env.payload) {
         Ok(h) => h,
         Err(_) => {
-            state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+            let err_json = make_conn_envelope(
+                "error",
+                json!({
+                    "code": "ZSP_E_INVALID_HELLO",
+                    "class": "fatal_session",
+                    "retryable": false,
+                    "message": "Malformed hello capability payload.",
+                    "scope": "connection"
+                }),
+            );
+            let _ = ws_tx.send(Message::Text(err_json.into())).await;
+            let _ = ws_tx.send(Message::Close(None)).await;
             return;
         }
     };
@@ -337,33 +506,34 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                 serde_json::to_value(&err_payload).unwrap_or(json!({})),
             );
             let _ = ws_tx.send(Message::Text(err_json.into())).await;
-            state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+            let _ = ws_tx.send(Message::Close(None)).await;
             return;
         }
     };
 
-    let ack_json = make_conn_envelope(
-        "hello.ack",
-        json!({
-            "version": negotiated.version,
-            "codec": negotiated.codec,
-            "accepted_features": negotiated.accepted_features,
-            "max_frame_bytes": negotiated.max_frame_bytes,
-            "heartbeat_ms": negotiated.heartbeat_ms,
-            "auth_refresh_mode": negotiated.auth_refresh_mode,
-            "connection_id": conn_id,
-            "connection_gen": "1",
-            "auth_gen": "1",
-            "server_time_ms": now_unix_ms(),
-            "resume_supported": !state.config.privacy_disable_replay
-        }),
-    );
+    let mut hello_ack_payload = json!({
+        "version": negotiated.version,
+        "codec": negotiated.codec,
+        "accepted_features": negotiated.accepted_features,
+        "max_frame_bytes": negotiated.max_frame_bytes,
+        "heartbeat_ms": negotiated.heartbeat_ms,
+        "auth_refresh_mode": negotiated.auth_refresh_mode,
+        "connection_id": conn_id,
+        "connection_gen": "1",
+        "auth_gen": "1",
+        "server_time_ms": now_unix_ms(),
+        "resume_supported": !state.config.privacy_disable_replay
+    });
+    if !state.config.privacy_disable_replay {
+        hello_ack_payload["resume_token"] = json!(state.mint_initial_resume_token(&claims, &conn_id));
+    }
+
+    let ack_json = make_conn_envelope("hello.ack", hello_ack_payload);
     if ws_tx.send(Message::Text(ack_json.into())).await.is_err() {
-        state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
-    let (emergency_tx, mut emergency_rx) = mpsc::channel::<String>(128);
+    let (emergency_tx, mut emergency_rx) = mpsc::channel::<String>(256);
     let (sub_tx, mut sub_rx) = mpsc::channel::<zse_core::log_router::SubscriberCursor>(2048);
     let (pause_tx, mut pause_rx) = mpsc::channel::<(String, bool)>(256);
     let (detach_tx, mut detach_rx) = mpsc::channel::<String>(256);
@@ -380,6 +550,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
             },
         );
     }
+    slot_guard.attach_conn_id(conn_id.clone());
 
     // Spawn incoming client frame reader task
     let rx_state = state.clone();
@@ -418,7 +589,6 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
 
             let snap = rx_auth.snapshot();
             match env.event_type.as_str() {
-                // Subscribe to streams via optional extension `x_zse.subscribe`
                 "x_zse.subscribe" => {
                     if let Some(sids) = env.payload.get("streams").and_then(|v| v.as_array()) {
                         let from_begin = env
@@ -454,6 +624,52 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                     }
                 }
                 "resume.request" => {
+                    let idem_key = env.idempotency_key.as_deref().unwrap_or("");
+                    if !idem_key.is_empty() {
+                        match rx_state.idempotency.check(
+                            &snap.claims.tenant_id,
+                            &snap.claims.session_id,
+                            idem_key,
+                            "resume.request",
+                            &env.payload,
+                        ) {
+                            IdempotencyCheck::Cached(cached) => {
+                                let _ = rx_em_tx.send(cached).await;
+                                continue;
+                            }
+                            IdempotencyCheck::Conflict => {
+                                let err = make_conn_envelope(
+                                    "error",
+                                    json!({
+                                        "code": "ZSP_E_IDEMPOTENCY_CONFLICT",
+                                        "class": "policy_blocked",
+                                        "retryable": false,
+                                        "message": "Resume idempotency key reused with a different payload.",
+                                        "scope": "session"
+                                    }),
+                                );
+                                let _ = rx_em_tx.send(err).await;
+                                continue;
+                            }
+                            IdempotencyCheck::CapacityExceeded => {
+                                let err = make_conn_envelope(
+                                    "error",
+                                    json!({
+                                        "code": "ZSP_E_IDEMPOTENCY_CAP",
+                                        "class": "rate_limited",
+                                        "retryable": true,
+                                        "retry_after_ms": 1000,
+                                        "message": "Session idempotency store capacity reached.",
+                                        "scope": "session"
+                                    }),
+                                );
+                                let _ = rx_em_tx.send(err).await;
+                                continue;
+                            }
+                            IdempotencyCheck::Fresh => {}
+                        }
+                    }
+
                     let page_idx = env.payload["page_index"].as_u64().unwrap_or(0) as u32;
                     let rt = env.payload["resume_token"].as_str().unwrap_or("");
                     let token_ok = rx_state
@@ -520,22 +736,27 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                             }
                         }
                     }
-                    let next_rt = rx_state.auth.mint_resume_token(&ResumeTokenClaims {
-                        tenant_id: snap.claims.tenant_id.clone(),
-                        session_id: snap.claims.session_id.clone(),
-                        subject_id: snap.claims.subject_id.clone(),
-                        run_scope_hash: "rotated".into(),
-                        jti: format!("rt_{}_{}", rx_conn_id, now_unix_ms()),
-                        exp_ms: now_unix_ms() + 60_000,
+
+                    // Only mint a rotated resume_token when the incoming token succeeded!
+                    let mut res_payload = json!({
+                        "page_index": page_idx,
+                        "results": results
                     });
-                    let res_json = make_conn_envelope(
-                        "resume.result",
-                        json!({
-                            "page_index": page_idx,
-                            "next_resume_token": next_rt,
-                            "results": results
-                        }),
-                    );
+                    if token_ok && !rx_state.config.privacy_disable_replay {
+                        let next_rt = rx_state.mint_initial_resume_token(&snap.claims, &rx_conn_id);
+                        res_payload["next_resume_token"] = json!(next_rt);
+                    }
+                    let res_json = make_conn_envelope("resume.result", res_payload);
+                    if !idem_key.is_empty() && token_ok {
+                        rx_state.idempotency.record(
+                            &snap.claims.tenant_id,
+                            &snap.claims.session_id,
+                            idem_key,
+                            "resume.request",
+                            &env.payload,
+                            &res_json,
+                        );
+                    }
                     let _ = rx_em_tx.send(res_json).await;
                 }
                 "auth.refresh" => {
@@ -550,7 +771,6 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                                 .metrics
                                 .auth_refresh_ok
                                 .fetch_add(1, Ordering::Relaxed);
-                            // Immediately detach any stream whose scope shrunk (ADR-0004!)
                             let revoked_sids = rx_state.router.streams_missing_scope(
                                 &snap.claims.tenant_id,
                                 &snap.claims.session_id,
@@ -608,7 +828,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                         &env.event_type,
                         idem_key,
                         &env.payload,
-                        &rx_pause_tx,
+                        Some(&rx_pause_tx),
                     )
                     .await;
                     rx_state
@@ -617,12 +837,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                     let _ = rx_em_tx.send(ack_reply).await;
                 }
                 "interaction.response" => {
-                    let can_respond = snap
-                        .claims
-                        .scopes
-                        .iter()
-                        .any(|s| s == "interaction:respond" || s == "*");
-                    if !can_respond {
+                    if !snap.claims.has_scope("interaction:respond") {
                         let err_json = make_conn_envelope(
                             "error",
                             json!({
@@ -640,6 +855,30 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                     let nonce = env.payload["interaction_nonce"].as_str().unwrap_or("");
                     let hash = env.payload.get("args_sha256").and_then(|v| v.as_str());
                     let dec = env.payload["decision"].as_str().unwrap_or("deny");
+
+                    // Verify interaction belongs to the target stream AND caller owns that stream!
+                    let expected_stream = rx_fence.pending_hitl_stream(int_id);
+                    if expected_stream.as_deref() != Some(env.stream_id.as_str())
+                        || !rx_state.router.assert_stream_owner(
+                            &env.stream_id,
+                            &snap.claims.tenant_id,
+                            &snap.claims.session_id,
+                        )
+                    {
+                        let err_json = make_conn_envelope(
+                            "error",
+                            json!({
+                                "code": "ZSP_E_INTERACTION_REJECTED",
+                                "class": "policy_blocked",
+                                "retryable": false,
+                                "message": "Interaction stream ownership mismatch.",
+                                "scope": "stream"
+                            }),
+                        );
+                        let _ = rx_em_tx.send(err_json).await;
+                        continue;
+                    }
+
                     match rx_fence.resolve_hitl(int_id, nonce, hash, dec) {
                         HitlResolution::Resolved {
                             interaction_id,
@@ -660,14 +899,14 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                                 None,
                             );
                         }
-                        other => {
+                        _ => {
                             let err_json = make_conn_envelope(
                                 "error",
                                 json!({
                                     "code": "ZSP_E_INTERACTION_REJECTED",
                                     "class": "policy_blocked",
                                     "retryable": false,
-                                    "message": format!("Interaction rejected: {other:?}"),
+                                    "message": "Interaction rejected.",
                                     "scope": "stream"
                                 }),
                             );
@@ -680,7 +919,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
         }
     });
 
-    // Main DRR writer pump for this WebSocket connection
+    // Main event-driven DRR writer pump for this WebSocket connection
     let mut scheduler = ConnectionScheduler::new(
         state.config.limits.drr_quantum_bytes,
         state.config.limits.drr_max_events_per_turn,
@@ -689,12 +928,12 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
     let mut heartbeat_tick = tokio::time::interval_at(tokio::time::Instant::now() + hb_dur, hb_dur);
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let send_deadline = Duration::from_millis(state.config.limits.per_frame_send_deadline_ms);
-    let conn_wake = Arc::new(tokio::sync::Notify::new());
-    let mut auth_watchdog_tick = tokio::time::interval(Duration::from_millis(25));
-    auth_watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let conn_wake = Arc::new(Notify::new());
+    let mut drain_rx = state.drain_tx.subscribe();
+    let mut rev_watchdog = tokio::time::interval(Duration::from_millis(100));
+    rev_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // 1. Check write-boundary revocation / expiry gate BEFORE flushing queued frames (ADR-0004!)
         if let Err(auth_err) = auth_state.check_write_boundary(&state.revocations) {
             state
                 .metrics
@@ -722,10 +961,11 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                 ws_tx.send(Message::Text(term.into())),
             )
             .await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), ws_tx.send(Message::Close(None)))
+                .await;
             break;
         }
 
-        // Drain pending subscription / control channel updates non-blockingly
         while let Ok(cur) = sub_rx.try_recv() {
             if scheduler.subscription_count() < state.config.limits.max_subscriptions_per_connection
             {
@@ -733,6 +973,19 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                     .router
                     .register_connection_waker(&cur.stream_id, &conn_wake);
                 scheduler.add_subscription(cur);
+            } else {
+                let err = make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_SUBSCRIPTION_LIMIT",
+                        "class": "rate_limited",
+                        "retryable": true,
+                        "retry_after_ms": 1000,
+                        "message": "Connection subscription cap reached.",
+                        "scope": "connection"
+                    }),
+                );
+                scheduler.push_emergency(err);
             }
         }
         while let Ok((sid, paused)) = pause_rx.try_recv() {
@@ -749,26 +1002,29 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
         if !items.is_empty() {
             let mut closed_transport = false;
             let mut fed_any = false;
+            // Hold TrackedFrame Arcs until flush() completes so last-owner memory accounting
+            // accurately covers frames sitting inside the WebSocket write buffer (Opus #7)!
+            let mut in_flight_frames: Vec<Arc<TrackedFrame>> = Vec::with_capacity(items.len());
+
             for item in items {
-                // Preempt immediately if an emergency control arrived mid-turn!
                 while let Ok(em) = emergency_rx.try_recv() {
                     if auth_state.check_write_boundary(&state.revocations).is_err() {
                         closed_transport = true;
                         break;
                     }
-                    if tokio::time::timeout(send_deadline, ws_tx.feed(Message::Text(em.into())))
+                    match tokio::time::timeout(send_deadline, ws_tx.feed(Message::Text(em.into())))
                         .await
-                        .is_err()
                     {
-                        closed_transport = true;
-                        break;
+                        Ok(Ok(())) => fed_any = true,
+                        _ => {
+                            closed_transport = true;
+                            break;
+                        }
                     }
-                    fed_any = true;
                 }
                 if closed_transport {
                     break;
                 }
-                // Re-verify write-boundary revocation before EVERY frame!
                 if auth_state.check_write_boundary(&state.revocations).is_err() {
                     closed_transport = true;
                     break;
@@ -779,7 +1035,9 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                         state.metrics.observe_scheduler_lag_us(
                             frame.enqueued_at.elapsed().as_micros() as u64,
                         );
-                        match Utf8Bytes::try_from(frame.wire_json.clone()) {
+                        let bytes = frame.wire_json.clone();
+                        in_flight_frames.push(frame);
+                        match Utf8Bytes::try_from(bytes) {
                             Ok(u) => u,
                             Err(_) => continue,
                         }
@@ -789,32 +1047,18 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                         expected_seq,
                         oldest_available,
                     } => {
-                        let env = Envelope {
-                            v: 1,
-                            stream_id,
-                            run_id: "_conn".into(),
-                            epoch: DecimalU64::ONE,
-                            seq: DecimalU64(expected_seq.max(1)),
-                            event_type: "error".into(),
-                            payload: json!({
+                        // Emit on `_conn` (epoch=0, seq=0) so it NEVER collides with lost stream seq (Opus #12!)
+                        make_conn_envelope(
+                            "error",
+                            json!({
                                 "code": "ZSP_E_GAP_UNRECOVERABLE",
                                 "class": "gap_unrecoverable",
                                 "retryable": false,
-                                "message": format!("Slow subscriber lapped (expected seq {expected_seq}, oldest {oldest_available})."),
+                                "message": format!("Slow subscriber lapped on stream '{stream_id}' (expected seq {expected_seq}, oldest {oldest_available})."),
                                 "scope": "stream"
                             }),
-                            root_run_id: None,
-                            parent_stream_id: None,
-                            agent_id: None,
-                            message_id: None,
-                            tool_call_id: None,
-                            ts_ms: Some(now_unix_ms()),
-                            traceparent: None,
-                            idempotency_key: None,
-                        };
-                        String::from_utf8(encode_envelope(&env, limits).unwrap_or_default())
-                            .unwrap_or_default()
-                            .into()
+                        )
+                        .into()
                     }
                     ScheduledItem::StreamClosed(_) | ScheduledItem::StreamEpochReset { .. } => {
                         continue
@@ -833,15 +1077,19 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
                     }
                 }
             }
-            if !closed_transport
-                && fed_any
-                && tokio::time::timeout(send_deadline, ws_tx.flush())
-                    .await
-                    .is_err()
-            {
-                closed_transport = true;
+            if !closed_transport && fed_any {
+                match tokio::time::timeout(send_deadline, ws_tx.flush()).await {
+                    Ok(Ok(())) => {}
+                    _ => closed_transport = true,
+                }
             }
+            drop(in_flight_frames);
             if closed_transport {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    ws_tx.send(Message::Close(None)),
+                )
+                .await;
                 break;
             }
             tokio::task::yield_now().await;
@@ -849,12 +1097,29 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
         }
 
         if reader_task.is_finished() {
+            let _ = ws_tx.send(Message::Close(None)).await;
             break;
         }
 
         tokio::select! {
             _ = conn_wake.notified() => {}
-            _ = auth_watchdog_tick.tick() => {}
+            _ = drain_rx.recv() => {
+                let notice = make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_SERVER_HANDOVER",
+                        "class": "transient_transport",
+                        "retryable": true,
+                        "retry_after_ms": 250,
+                        "message": "Server draining for graceful handover; reconnect and resume.",
+                        "scope": "connection"
+                    }),
+                );
+                let _ = tokio::time::timeout(Duration::from_millis(250), ws_tx.send(Message::Text(notice.into()))).await;
+                let _ = tokio::time::timeout(Duration::from_millis(100), ws_tx.send(Message::Close(None))).await;
+                break;
+            }
+            _ = rev_watchdog.tick() => {}
             _ = heartbeat_tick.tick() => {
                 let hb = make_conn_envelope("heartbeat", json!({ "server_time_ms": now_unix_ms() }));
                 if tokio::time::timeout(send_deadline, ws_tx.send(Message::Text(hb.into()))).await.is_err() {
@@ -868,19 +1133,30 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, claims: S
             }
             maybe_cur = sub_rx.recv() => {
                 if let Some(cur) = maybe_cur {
-                    state.router.register_connection_waker(&cur.stream_id, &conn_wake);
-                    scheduler.add_subscription(cur);
+                    if scheduler.subscription_count() < state.config.limits.max_subscriptions_per_connection {
+                        state.router.register_connection_waker(&cur.stream_id, &conn_wake);
+                        scheduler.add_subscription(cur);
+                    } else {
+                        let err = make_conn_envelope(
+                            "error",
+                            json!({
+                                "code": "ZSP_E_SUBSCRIPTION_LIMIT",
+                                "class": "rate_limited",
+                                "retryable": true,
+                                "retry_after_ms": 1000,
+                                "message": "Connection subscription cap reached.",
+                                "scope": "connection"
+                            }),
+                        );
+                        scheduler.push_emergency(err);
+                    }
                 }
             }
         }
     }
 
     reader_task.abort();
-    {
-        let mut conns = state.connections.lock().expect("connections mutex");
-        conns.remove(&conn_id);
-    }
-    state.metrics.active_clients.fetch_sub(1, Ordering::Relaxed);
+    // ConnectionSlotGuard drops here, releasing registry entry + global/per-tenant counters atomically!
 }
 
 async fn handle_control_command(
@@ -890,68 +1166,127 @@ async fn handle_control_command(
     event_type: &str,
     idem_key: &str,
     payload: &Value,
-    pause_tx: &mpsc::Sender<(String, bool)>,
+    pause_tx: Option<&mpsc::Sender<(String, bool)>>,
 ) -> String {
-    let preview_ack = make_conn_envelope(
-        "control.ack",
-        json!({
-            "idempotency_key": idem_key,
-            "command_type": event_type,
-            "accepted": true,
-            "fence_committed_ms": now_unix_ms()
-        }),
-    );
-
-    match state.idempotency.check_or_record(
-        &claims.tenant_id,
-        &claims.session_id,
-        idem_key,
-        event_type,
-        payload,
-        &preview_ack,
-    ) {
-        IdempotencyCheck::Cached(cached) => return cached,
-        IdempotencyCheck::Conflict => {
-            return make_conn_envelope(
-                "error",
-                json!({
-                    "code": "ZSP_E_IDEMPOTENCY_CONFLICT",
-                    "class": "policy_blocked",
-                    "retryable": false,
-                    "message": "Idempotency key reused with a different payload.",
-                    "scope": "session"
-                }),
-            );
-        }
-        IdempotencyCheck::CapacityExceeded => {
-            return make_conn_envelope(
-                "error",
-                json!({
-                    "code": "ZSP_E_IDEMPOTENCY_CAP",
-                    "class": "rate_limited",
-                    "retryable": true,
-                    "retry_after_ms": 1000,
-                    "message": "Session idempotency store capacity reached.",
-                    "scope": "session"
-                }),
-            );
-        }
-        IdempotencyCheck::Fresh => {}
+    // Scope enforcement on all mutating control commands (fixes Sonnet B1!)
+    if !claims.has_scope("control") && !claims.has_scope("stream:write") {
+        return make_conn_envelope(
+            "error",
+            json!({
+                "code": "ZSP_E_CONTROL_FORBIDDEN",
+                "class": "policy_blocked",
+                "retryable": false,
+                "message": "Missing required control scope.",
+                "scope": "session"
+            }),
+        );
     }
 
-    match event_type {
+    // Step 1: Check idempotency BEFORE executing (never pre-cache an unexecuted preview ack!)
+    if !idem_key.is_empty() {
+        match state.idempotency.check(
+            &claims.tenant_id,
+            &claims.session_id,
+            idem_key,
+            event_type,
+            payload,
+        ) {
+            IdempotencyCheck::Cached(cached) => return cached,
+            IdempotencyCheck::Conflict => {
+                return make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_IDEMPOTENCY_CONFLICT",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "Idempotency key reused with a different payload.",
+                        "scope": "session"
+                    }),
+                );
+            }
+            IdempotencyCheck::CapacityExceeded => {
+                return make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_IDEMPOTENCY_CAP",
+                        "class": "rate_limited",
+                        "retryable": true,
+                        "retry_after_ms": 1000,
+                        "message": "Session idempotency store capacity reached.",
+                        "scope": "session"
+                    }),
+                );
+            }
+            IdempotencyCheck::Fresh => {}
+        }
+    }
+
+    // Step 2: Execute command with strict stream ownership verification (fixes B1!)
+    let response = match event_type {
         "control.cancel" => {
+            let target = payload["target_stream_id"].as_str().unwrap_or("");
+            if target.is_empty()
+                || !state
+                    .router
+                    .assert_stream_owner(target, &claims.tenant_id, &claims.session_id)
+            {
+                make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_POLICY_BLOCKED",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "Target stream not found or not owned by session.",
+                        "scope": "stream"
+                    }),
+                )
+            } else {
+                state
+                    .metrics
+                    .control_cancel_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let cascade = payload
+                    .get("cancel_children")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let (affected, committed_ms) = fence.cancel_stream(target, cascade);
+                for sid in affected {
+                    if state
+                        .router
+                        .assert_stream_owner(&sid, &claims.tenant_id, &claims.session_id)
+                    {
+                        let _ = state.router.publish_payload(
+                            &sid,
+                            "run.end",
+                            json!({ "reason": "cancelled" }),
+                            None,
+                            None,
+                            None,
+                        );
+                        state.router.close_stream(&sid);
+                    }
+                }
+                make_conn_envelope(
+                    "control.ack",
+                    json!({
+                        "idempotency_key": idem_key,
+                        "command_type": "control.cancel",
+                        "accepted": true,
+                        "fence_committed_ms": committed_ms
+                    }),
+                )
+            }
+        }
+        "control.abort_all" => {
             state
                 .metrics
-                .control_cancel_total
+                .control_abort_all_total
                 .fetch_add(1, Ordering::Relaxed);
-            let target = payload["target_stream_id"].as_str().unwrap_or("");
-            let cascade = payload
-                .get("cancel_children")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let (affected, committed_ms) = fence.cancel_stream(target, cascade);
-            for sid in affected {
+            let committed_ms = fence.abort_all();
+            let owned = state
+                .router
+                .session_active_streams(&claims.tenant_id, &claims.session_id);
+            for sid in owned {
                 let _ = state.router.publish_payload(
                     &sid,
                     "run.end",
@@ -966,22 +1301,6 @@ async fn handle_control_command(
                 "control.ack",
                 json!({
                     "idempotency_key": idem_key,
-                    "command_type": "control.cancel",
-                    "accepted": true,
-                    "fence_committed_ms": committed_ms
-                }),
-            )
-        }
-        "control.abort_all" => {
-            state
-                .metrics
-                .control_abort_all_total
-                .fetch_add(1, Ordering::Relaxed);
-            let committed_ms = fence.abort_all();
-            make_conn_envelope(
-                "control.ack",
-                json!({
-                    "idempotency_key": idem_key,
                     "command_type": "control.abort_all",
                     "accepted": true,
                     "fence_committed_ms": committed_ms
@@ -990,37 +1309,108 @@ async fn handle_control_command(
         }
         "control.pause" | "control.resume" => {
             let target = payload["target_stream_id"].as_str().unwrap_or("");
-            let cseq = payload["control_seq"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let accepted = fence.accept_control_seq(target, cseq);
-            if accepted {
-                let _ = pause_tx
-                    .send((target.to_string(), event_type == "control.pause"))
-                    .await;
+            let Some(ptx) = pause_tx else {
+                return make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_CONNECTION_REQUIRED",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "connection_id is required for control.pause/resume.",
+                        "scope": "connection"
+                    }),
+                );
+            };
+            if target.is_empty()
+                || !state
+                    .router
+                    .assert_stream_owner(target, &claims.tenant_id, &claims.session_id)
+            {
+                make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_POLICY_BLOCKED",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "Target stream not found or not owned by session.",
+                        "scope": "stream"
+                    }),
+                )
+            } else {
+                let cseq = payload["control_seq"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let accepted = fence.accept_control_seq(target, cseq);
+                if accepted {
+                    let _ = ptx
+                        .send((target.to_string(), event_type == "control.pause"))
+                        .await;
+                }
+                make_conn_envelope(
+                    "control.ack",
+                    json!({
+                        "idempotency_key": idem_key,
+                        "command_type": event_type,
+                        "accepted": accepted,
+                        "fence_committed_ms": now_unix_ms()
+                    }),
+                )
             }
-            make_conn_envelope(
-                "control.ack",
-                json!({
-                    "idempotency_key": idem_key,
-                    "command_type": event_type,
-                    "accepted": accepted,
-                    "fence_committed_ms": now_unix_ms()
-                }),
-            )
         }
-        "control.steer" => make_conn_envelope(
-            "control.ack",
+        "control.steer" => {
+            let target = payload["target_stream_id"].as_str().unwrap_or("");
+            if !target.is_empty()
+                && !state
+                    .router
+                    .assert_stream_owner(target, &claims.tenant_id, &claims.session_id)
+            {
+                make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_POLICY_BLOCKED",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "Target stream not found or not owned by session.",
+                        "scope": "stream"
+                    }),
+                )
+            } else {
+                make_conn_envelope(
+                    "control.ack",
+                    json!({
+                        "idempotency_key": idem_key,
+                        "command_type": "control.steer",
+                        "accepted": true,
+                        "fence_committed_ms": now_unix_ms()
+                    }),
+                )
+            }
+        }
+        _ => make_conn_envelope(
+            "error",
             json!({
-                "idempotency_key": idem_key,
-                "command_type": "control.steer",
-                "accepted": true,
-                "fence_committed_ms": now_unix_ms()
+                "code": "ZSP_E_UNSUPPORTED_CONTROL",
+                "class": "policy_blocked",
+                "retryable": false,
+                "message": "Unsupported control event type.",
+                "scope": "connection"
             }),
         ),
-        _ => preview_ack,
+    };
+
+    // Step 3: Record ACTUAL post-execution response (fixes Opus #16 / Sonnet S2!)
+    if !idem_key.is_empty() {
+        state.idempotency.record(
+            &claims.tenant_id,
+            &claims.session_id,
+            idem_key,
+            event_type,
+            payload,
+            &response,
+        );
     }
+    response
 }
 
 #[derive(Deserialize)]
@@ -1034,13 +1424,18 @@ async fn sse_post_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
-    Json(body): Json<SseStreamRequest>,
+    body: Bytes,
 ) -> Response {
+    // Authenticate BEFORE parsing JSON body (fixes Sonnet S6!)
     let claims = match authenticate_request(&state, &headers, &query, true) {
         Ok(c) => c,
         Err((status, msg)) => return (status, msg).into_response(),
     };
-    build_sse_response(state, claims, body.streams, body.from_beginning)
+    let req: SseStreamRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid JSON request body.").into_response(),
+    };
+    build_sse_response(state, claims, req.streams, req.from_beginning)
 }
 
 async fn sse_get_handler(
@@ -1073,16 +1468,18 @@ fn build_sse_response(
     if state.draining.load(Ordering::Acquire) {
         return (StatusCode::SERVICE_UNAVAILABLE, "Server draining").into_response();
     }
+    let Some(mut slot_guard) = state.try_acquire_connection_slot(&claims.tenant_id) else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Max connections reached").into_response();
+    };
     state
         .metrics
         .sse_connections_total
         .fetch_add(1, Ordering::Relaxed);
-    state.metrics.active_clients.fetch_add(1, Ordering::Relaxed);
 
-    let conn_num = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let conn_id = format!("sse_{conn_num}");
+    let conn_id = generate_random_id("sse", 16);
     let auth_state = ConnectionAuthState::new(conn_id.clone(), 1, claims.clone());
-    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
+    // Tight bounded SSE channel (32 frames) + send timeout prevents 16 MiB un-accounted queue bloat!
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(32);
     let (emergency_tx, mut emergency_rx) = mpsc::channel::<String>(64);
     let (pause_tx, mut pause_rx) = mpsc::channel::<(String, bool)>(64);
     let (detach_tx, mut detach_rx) = mpsc::channel::<String>(64);
@@ -1099,43 +1496,51 @@ fn build_sse_response(
             },
         );
     }
+    slot_guard.attach_conn_id(conn_id.clone());
 
     let pump_state = state.clone();
     let pump_conn = conn_id.clone();
     tokio::spawn(async move {
+        let _guard = slot_guard; // Guaranteed atomic cleanup on ANY exit path!
         let mut scheduler = ConnectionScheduler::new(
             pump_state.config.limits.drr_quantum_bytes,
             pump_state.config.limits.drr_max_events_per_turn,
         );
-        let ack = make_conn_envelope(
-            "hello.ack",
-            json!({
-                "version": 1,
-                "codec": "json",
-                "accepted_features": ["paginated_resume", "in_band_auth_refresh"],
-                "max_frame_bytes": pump_state.config.limits.max_frame_bytes,
-                "heartbeat_ms": pump_state.config.limits.heartbeat_ms,
-                "auth_refresh_mode": "in_band",
-                "connection_id": pump_conn,
-                "connection_gen": "1",
-                "auth_gen": "1",
-                "server_time_ms": now_unix_ms(),
-                "resume_supported": !pump_state.config.privacy_disable_replay
-            }),
-        );
+        let conn_wake = Arc::new(Notify::new());
+        let mut drain_rx = pump_state.drain_tx.subscribe();
+        let send_deadline =
+            Duration::from_millis(pump_state.config.limits.per_frame_send_deadline_ms);
+
+        let mut ack_payload = json!({
+            "version": 1,
+            "codec": "json",
+            "accepted_features": ["paginated_resume", "in_band_auth_refresh"],
+            "max_frame_bytes": pump_state.config.limits.max_frame_bytes,
+            "heartbeat_ms": pump_state.config.limits.heartbeat_ms,
+            "auth_refresh_mode": "in_band",
+            "connection_id": pump_conn,
+            "connection_gen": "1",
+            "auth_gen": "1",
+            "server_time_ms": now_unix_ms(),
+            "resume_supported": !pump_state.config.privacy_disable_replay
+        });
+        if !pump_state.config.privacy_disable_replay {
+            ack_payload["resume_token"] =
+                json!(pump_state.mint_initial_resume_token(&claims, &pump_conn));
+        }
+        let ack = make_conn_envelope("hello.ack", ack_payload);
+
         let mut frame_idx = 1u64;
-        if tx
-            .send(Ok(SseEvent::default()
+        if tokio::time::timeout(
+            send_deadline,
+            tx.send(Ok(SseEvent::default()
                 .event("zsp")
                 .id(format!("c_1_{frame_idx}"))
-                .data(ack)))
-            .await
-            .is_err()
+                .data(ack))),
+        )
+        .await
+        .is_err()
         {
-            pump_state
-                .metrics
-                .active_clients
-                .fetch_sub(1, Ordering::Relaxed);
             return;
         }
 
@@ -1150,33 +1555,55 @@ fn build_sse_response(
                 &claims.scopes,
                 from_beginning,
             ) {
+                pump_state
+                    .router
+                    .register_connection_waker(&cur.stream_id, &conn_wake);
                 scheduler.add_subscription(cur);
+            } else {
+                let denied = make_conn_envelope(
+                    "error",
+                    json!({
+                        "code": "ZSP_E_POLICY_BLOCKED",
+                        "class": "policy_blocked",
+                        "retryable": false,
+                        "message": "Stream access denied.",
+                        "scope": "stream"
+                    }),
+                );
+                scheduler.push_emergency(denied);
             }
         }
 
-        let mut tick = tokio::time::interval(Duration::from_millis(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rev_watchdog = tokio::time::interval(Duration::from_millis(100));
+        rev_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
-            if auth_state
-                .check_write_boundary(&pump_state.revocations)
-                .is_err()
-            {
+        'pump: loop {
+            if tx.is_closed() {
+                break 'pump;
+            }
+            if let Err(auth_err) = auth_state.check_write_boundary(&pump_state.revocations) {
+                let cls = if auth_err == AuthError::Revoked {
+                    "auth_revoked"
+                } else {
+                    "auth_expired"
+                };
                 let term = make_conn_envelope(
                     "error",
                     json!({
                         "code": "ZSP_E_AUTH_TERMINATED",
-                        "class": "auth_expired",
+                        "class": cls,
                         "retryable": false,
                         "message": "Authentication expired or revoked.",
                         "scope": "session",
                         "reauth_required": true
                     }),
                 );
-                let _ = tx
-                    .send(Ok(SseEvent::default().event("zsp").data(term)))
-                    .await;
-                break;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    tx.send(Ok(SseEvent::default().event("zsp").data(term))),
+                )
+                .await;
+                break 'pump;
             }
             while let Ok(em) = emergency_rx.try_recv() {
                 scheduler.push_emergency(em);
@@ -1191,54 +1618,88 @@ fn build_sse_response(
             let items = scheduler.next_turn(&pump_state.router);
             if items.is_empty() {
                 if scheduler.subscription_count() == 0 {
-                    break;
+                    break 'pump;
                 }
-                tick.tick().await;
+                tokio::select! {
+                    _ = tx.closed() => break 'pump,
+                    _ = conn_wake.notified() => {}
+                    _ = rev_watchdog.tick() => {}
+                    _ = drain_rx.recv() => {
+                        let notice = make_conn_envelope(
+                            "error",
+                            json!({
+                                "code": "ZSP_E_SERVER_HANDOVER",
+                                "class": "transient_transport",
+                                "retryable": true,
+                                "retry_after_ms": 250,
+                                "message": "Server draining for graceful handover; reconnect and resume.",
+                                "scope": "connection"
+                            }),
+                        );
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            tx.send(Ok(SseEvent::default().event("zsp").data(notice))),
+                        ).await;
+                        break 'pump;
+                    }
+                    maybe_em = emergency_rx.recv() => {
+                        if let Some(em) = maybe_em {
+                            scheduler.push_emergency(em);
+                        }
+                    }
+                }
                 continue;
             }
+
             for item in items {
+                // Per-frame write-boundary revocation gate (ADR-0004 — fixes Sonnet S6!)
+                if auth_state
+                    .check_write_boundary(&pump_state.revocations)
+                    .is_err()
+                {
+                    break 'pump;
+                }
                 let data = match item {
                     ScheduledItem::EmergencyControl(s) => s,
                     ScheduledItem::DataFrame(f) => {
                         std::str::from_utf8(&f.wire_json).unwrap_or("").to_string()
                     }
-                    ScheduledItem::StreamClosed(_) => continue,
-                    ScheduledItem::StreamGap { stream_id, .. } => make_conn_envelope(
+                    ScheduledItem::StreamClosed(_) | ScheduledItem::StreamEpochReset { .. } => {
+                        continue
+                    }
+                    ScheduledItem::StreamGap {
+                        stream_id,
+                        expected_seq,
+                        oldest_available,
+                    } => make_conn_envelope(
                         "error",
                         json!({
                             "code": "ZSP_E_GAP_UNRECOVERABLE",
                             "class": "gap_unrecoverable",
                             "retryable": false,
-                            "message": format!("Slow SSE subscriber lapped on {stream_id}."),
+                            "message": format!("Slow SSE subscriber lapped on '{stream_id}' (expected {expected_seq}, oldest {oldest_available})."),
                             "scope": "stream"
                         }),
                     ),
-                    ScheduledItem::StreamEpochReset { .. } => continue,
                 };
                 if data.is_empty() {
                     continue;
                 }
                 frame_idx += 1;
-                if tx
-                    .send(Ok(SseEvent::default()
+                match tokio::time::timeout(
+                    send_deadline,
+                    tx.send(Ok(SseEvent::default()
                         .event("zsp")
                         .id(format!("c_1_{frame_idx}"))
-                        .data(data)))
-                    .await
-                    .is_err()
+                        .data(data))),
+                )
+                .await
                 {
-                    break;
+                    Ok(Ok(())) => {}
+                    _ => break 'pump,
                 }
             }
         }
-        {
-            let mut conns = pump_state.connections.lock().expect("connections");
-            conns.remove(&pump_conn);
-        }
-        pump_state
-            .metrics
-            .active_clients
-            .fetch_sub(1, Ordering::Relaxed);
     });
 
     let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(
@@ -1274,19 +1735,26 @@ async fn control_post_handler(
     };
     let env = match decode_envelope_str(&body, limits) {
         Ok(e) => e,
-        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid ZSP control envelope.").into_response(),
     };
-    // Verify `(connection_id, connection_gen)` binding atomically (ADR-0002!)
+    if !matches!(
+        env.event_type.as_str(),
+        "control.cancel" | "control.abort_all" | "control.pause" | "control.resume" | "control.steer"
+    ) {
+        return (StatusCode::BAD_REQUEST, "Expected a control.* event type.").into_response();
+    }
+
+    // Verify `(connection_id, connection_gen)` AND strict owner `(tenant_id, session_id)` (fixes B2!)
     let (pause_tx, em_tx) = {
         let conns = state.connections.lock().expect("connections");
         if let Some(cid) = env.payload.get("connection_id").and_then(|v| v.as_str()) {
             let Some(handle) = conns.get(cid) else {
-                return (
-                    StatusCode::CONFLICT,
-                    "Connection not owned by this node or stale connection_id.",
-                )
-                    .into_response();
+                return (StatusCode::FORBIDDEN, "Connection not owned by caller.").into_response();
             };
+            let owner = handle.auth_state.snapshot().claims;
+            if owner.tenant_id != claims.tenant_id || owner.session_id != claims.session_id {
+                return (StatusCode::FORBIDDEN, "Connection not owned by caller.").into_response();
+            }
             let req_gen = env
                 .payload
                 .get("connection_gen")
@@ -1296,14 +1764,13 @@ async fn control_post_handler(
             if req_gen != handle.auth_state.connection_gen {
                 return (StatusCode::CONFLICT, "Stale connection_gen.").into_response();
             }
-            (handle.pause_tx.clone(), Some(handle.emergency_tx.clone()))
+            (Some(handle.pause_tx.clone()), Some(handle.emergency_tx.clone()))
         } else {
-            let (ptx, _) = mpsc::channel(1);
-            (ptx, None)
+            (None, None)
         }
     };
 
-    let fence = state.fence_for_session(&claims.session_id);
+    let fence = state.fence_for_session(&claims.tenant_id, &claims.session_id);
     let ack = handle_control_command(
         &state,
         &claims,
@@ -1311,7 +1778,7 @@ async fn control_post_handler(
         &env.event_type,
         env.idempotency_key.as_deref().unwrap_or(""),
         &env.payload,
-        &pause_tx,
+        pause_tx.as_ref(),
     )
     .await;
     if let Some(tx) = em_tx {
@@ -1331,7 +1798,7 @@ async fn auth_refresh_post_handler(
     Query(query): Query<HashMap<String, String>>,
     body: String,
 ) -> Response {
-    let _claims = match authenticate_request(&state, &headers, &query, true) {
+    let claims = match authenticate_request(&state, &headers, &query, true) {
         Ok(c) => c,
         Err((status, msg)) => return (status, msg).into_response(),
     };
@@ -1348,12 +1815,17 @@ async fn auth_refresh_post_handler(
     };
     let handle_auth = {
         let conns = state.connections.lock().expect("connections");
-        conns
-            .get(cid)
-            .map(|h| (h.auth_state.clone(), h.detach_tx.clone()))
+        conns.get(cid).and_then(|h| {
+            let owner = h.auth_state.snapshot().claims;
+            if owner.tenant_id == claims.tenant_id && owner.session_id == claims.session_id {
+                Some((h.auth_state.clone(), h.detach_tx.clone()))
+            } else {
+                None
+            }
+        })
     };
     let Some((conn_auth, detach_tx)) = handle_auth else {
-        return (StatusCode::CONFLICT, "Unknown or closed connection_id").into_response();
+        return (StatusCode::FORBIDDEN, "Connection not owned by caller.").into_response();
     };
     let expected_gen = env.payload["expected_auth_gen"]
         .as_str()
@@ -1388,12 +1860,12 @@ async fn auth_refresh_post_handler(
             )
                 .into_response()
         }
-        Err(e) => {
+        Err(_) => {
             state
                 .metrics
                 .auth_refresh_fail
                 .fetch_add(1, Ordering::Relaxed);
-            (StatusCode::UNAUTHORIZED, format!("Refresh failed: {e:?}")).into_response()
+            (StatusCode::UNAUTHORIZED, "Authentication refresh failed.").into_response()
         }
     }
 }
@@ -1424,19 +1896,44 @@ struct SyntheticStartResp {
 }
 
 /// Deterministic local synthetic provider (Master Plan §0 & §4.1: zero paid inference!).
+/// Strictly opt-in (`enable_synthetic_routes = true`) — NOT mounted in production by default!
 async fn synthetic_start_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
-    Json(req): Json<SyntheticStartReq>,
+    body: Bytes,
 ) -> Response {
     let claims = match authenticate_request(&state, &headers, &query, false) {
         Ok(c) => c,
         Err((status, msg)) => return (status, msg).into_response(),
     };
-    let count = req.streams.min(state.config.limits.max_streams_per_session);
+    if !claims.has_scope("control") && !claims.has_scope("stream:write") {
+        return (StatusCode::FORBIDDEN, "Missing control/stream:write scope.").into_response();
+    }
+    let req: SyntheticStartReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid synthetic request JSON.").into_response(),
+    };
+    if req.streams == 0 {
+        return (StatusCode::BAD_REQUEST, "streams must be >= 1").into_response();
+    }
+
+    let existing_active = state
+        .router
+        .session_active_stream_count(&claims.tenant_id, &claims.session_id);
+    let remaining = state
+        .config
+        .limits
+        .max_streams_per_session
+        .saturating_sub(existing_active);
+    let count = req.streams.min(remaining);
+    if count == 0 {
+        return (StatusCode::TOO_MANY_REQUESTS, "Session active stream limit reached.")
+            .into_response();
+    }
+
     let mut stream_ids = Vec::with_capacity(count);
-    let fence = state.fence_for_session(&claims.session_id);
+    let fence = state.fence_for_session(&claims.tenant_id, &claims.session_id);
 
     for i in 0..count {
         let sid = format!("{}_{i}", req.stream_prefix);
@@ -1458,20 +1955,25 @@ async fn synthetic_start_handler(
             })
             .is_ok()
         {
+            if i > 0 {
+                let _ = fence.register_child(&format!("{}_0", req.stream_prefix), &sid);
+            }
             stream_ids.push(sid);
         }
+    }
+    if stream_ids.is_empty() {
+        return (StatusCode::CONFLICT, "Could not open requested streams.").into_response();
     }
 
     let router = state.router.clone();
     let metrics = state.metrics.clone();
     let budgets = state.config.budgets.clone();
     let ids_clone = stream_ids.clone();
-    let evs = req.events_per_stream;
-    let rate = req.events_per_sec_per_stream.max(1);
+    let evs = req.events_per_stream.min(100_000);
+    let rate = req.events_per_sec_per_stream.clamp(1, 5_000);
     let pbytes = req.payload_bytes.clamp(8, 16_384);
     let fault_mode = req.fault_mode.clone().unwrap_or_else(|| "normal".into());
 
-    // Open-loop paced synthetic generator: emits continuously across ALL streams!
     tokio::spawn(async move {
         let base_chunk: String =
             "The quick brown fox jumps over the lazy dog across deterministic ZSP streams. "
@@ -1585,6 +2087,30 @@ async fn synthetic_start_handler(
                     }
                 }
             }
+            if let Some(last) = tp.finish() {
+                match last {
+                    ThinkSegment::Reasoning(r) => {
+                        let _ = router.publish_payload(
+                            sid,
+                            "reasoning.summary.delta",
+                            json!({ "message_id": "m_1", "text": r, "source": "opt_in_tag" }),
+                            Some("m_1".into()),
+                            None,
+                            None,
+                        );
+                    }
+                    ThinkSegment::Text(t) => {
+                        let _ = router.publish_payload(
+                            sid,
+                            "text.delta",
+                            json!({ "message_id": "m_1", "text": t }),
+                            Some("m_1".into()),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
             let _ = router.publish_payload(
                 sid,
                 "run.end",
@@ -1603,7 +2129,7 @@ async fn synthetic_start_handler(
             for pct in 0..=100 {
                 let _ = pty.push(&format!("Building crate {pct}%\r"));
             }
-            if let Some((data, coalesced)) = pty.flush() {
+            while let Some((data, coalesced)) = pty.flush() {
                 let _ = router.publish_payload(
                     sid,
                     "terminal.delta",
@@ -1625,8 +2151,7 @@ async fn synthetic_start_handler(
             return;
         }
 
-        // Normal high-concurrency paced wave across all logical streams
-        let interval_us = (1_000_000u64 / rate).max(50);
+        let interval_us = (1_000_000u64 / rate).max(200);
         let mut ticker = tokio::time::interval(Duration::from_micros(interval_us));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
@@ -1677,15 +2202,22 @@ async fn synthetic_start_handler(
     Json(SyntheticStartResp { stream_ids }).into_response()
 }
 
-async fn compat_ag_ui_handler() -> Response {
+async fn compat_ag_ui_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err((status, msg)) = authenticate_request(&state, &headers, &query, false) {
+        return (status, msg).into_response();
+    }
     let mut body = String::new();
     for (ty, p) in [
-        ("run.start", json!({})),
+        ("run.start", json!({ "stream_id": "s_compat", "run_id": "r_compat" })),
         (
             "text.delta",
             json!({ "message_id": "m_1", "text": "Hello via AG-UI bridge" }),
         ),
-        ("run.end", json!({ "reason": "completed" })),
+        ("run.end", json!({ "stream_id": "s_compat", "run_id": "r_compat", "reason": "completed" })),
     ] {
         if let Some(chunk) = to_ag_ui_sse(ty, &p) {
             body.push_str(&chunk);
@@ -1712,15 +2244,24 @@ async fn compat_ag_ui_handler() -> Response {
         .into_response()
 }
 
-async fn compat_vercel_handler() -> Response {
+async fn compat_vercel_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err((status, msg)) = authenticate_request(&state, &headers, &query, false) {
+        return (status, msg).into_response();
+    }
     let mut body = String::new();
     for (ty, p) in [
+        ("run.start", json!({})),
         ("message.start", json!({ "message_id": "m_1" })),
         (
             "text.delta",
             json!({ "message_id": "m_1", "text": "Hello via Vercel UI v1 bridge" }),
         ),
         ("message.end", json!({ "message_id": "m_1" })),
+        ("run.end", json!({ "reason": "completed" })),
     ] {
         if let Some(chunk) = to_vercel_ui_sse(ty, &p) {
             body.push_str(&chunk);

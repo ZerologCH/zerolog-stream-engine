@@ -5,7 +5,9 @@ use hyper::Request;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -43,7 +45,15 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // 2. Query-string token MUST be rejected with 400 (Threat T-03)
+    // 2. /v1/synthetic/start MUST be 404 by default (opt-in only, fixes B3!)
+    let synth_req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{host}/v1/synthetic/start"))
+        .body(Full::new(Bytes::from("{}")))
+        .unwrap();
+    assert_eq!(client.request(synth_req).await.unwrap().status(), 404);
+
+    // 3. Query-string token MUST be rejected with 400 (Threat T-03)
     let resp = client
         .get(
             format!("http://{host}/v1/stream?token=secret123")
@@ -54,12 +64,12 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
         .unwrap();
     assert_eq!(resp.status(), 400);
 
-    // 3. Disallowed Origin MUST be rejected with 403 (CSWSH / CSRF T-13)
+    // 4. Disallowed Origin MUST be rejected with 403 (CSWSH / CSRF T-13)
     let claims = SessionClaims {
         tenant_id: "t_1".into(),
         subject_id: "u_1".into(),
         session_id: "sess_http".into(),
-        scopes: vec!["stream:read".into()],
+        scopes: vec!["stream:read".into(), "control".into()],
         jti: "jti_h1".into(),
         exp_ms: now_unix_ms() + 60_000,
     };
@@ -74,7 +84,7 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
         .unwrap();
     assert_eq!(client.request(bad_origin).await.unwrap().status(), 403);
 
-    // 4. Allowed Origin WITHOUT X-ZSP-Client CSRF header rejected with 403
+    // 5. Allowed Origin WITHOUT X-ZSP-Client CSRF header rejected with 403
     let missing_csrf = Request::builder()
         .method("POST")
         .uri(format!("http://{host}/v1/control"))
@@ -84,7 +94,7 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
         .unwrap();
     assert_eq!(client.request(missing_csrf).await.unwrap().status(), 403);
 
-    // 5. SSE unbuffered + private no-store headers + valid ZSP frames
+    // 6. SSE unbuffered + private no-store headers + valid ZSP frames + clean slot release
     state
         .router
         .open_stream(StreamMeta {
@@ -130,7 +140,11 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
     assert!(events.iter().any(|e| e.envelope.event_type == "hello.ack"));
     assert!(events.iter().any(|e| e.envelope.event_type == "text.delta"));
 
-    // 6. Prometheus /metrics must contain zero payload canary text (Threat T-11/T-21)
+    // Verify SSE disconnect releases active_clients cleanly (fixes Sonnet B6!)
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state.metrics.active_clients.load(Ordering::Relaxed), 0);
+
+    // 7. Prometheus /metrics must contain zero payload canary text (Threat T-11/T-21)
     let m_resp = client
         .get(format!("http://{host}/metrics").parse().unwrap())
         .await
@@ -149,23 +163,35 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
     assert!(!m_text.contains("SSE canary text"));
     assert!(!m_text.contains("s_sse_1"));
 
-    // 7. AG-UI & Vercel compat bridges respond cleanly
-    let ag = client
+    // 8. Authenticated AG-UI & Vercel compat bridges respond cleanly (unauthenticated rejected!)
+    let ag_unauth = client
         .get(format!("http://{host}/v1/compat/ag-ui").parse().unwrap())
         .await
         .unwrap();
-    assert_eq!(ag.status(), 200);
-    let vc = client
-        .get(format!("http://{host}/v1/compat/vercel").parse().unwrap())
-        .await
+    assert_eq!(ag_unauth.status(), 401);
+
+    let ag_req = Request::builder()
+        .method("GET")
+        .uri(format!("http://{host}/v1/compat/ag-ui"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .body(Full::new(Bytes::new()))
         .unwrap();
+    assert_eq!(client.request(ag_req).await.unwrap().status(), 200);
+
+    let vc_req = Request::builder()
+        .method("GET")
+        .uri(format!("http://{host}/v1/compat/vercel"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let vc = client.request(vc_req).await.unwrap();
     assert_eq!(vc.status(), 200);
     assert_eq!(
         vc.headers().get("x-vercel-ai-ui-message-stream").unwrap(),
         "v1"
     );
 
-    // 8. Graceful drain flips /readyz to 503 immediately
+    // 9. Graceful drain flips /readyz to 503 immediately
     state.start_drain();
     let drain_resp = client
         .get(format!("http://{host}/readyz").parse().unwrap())
@@ -175,20 +201,32 @@ async fn http_security_headers_query_token_rejection_origin_csrf_and_readyz_drai
 }
 
 #[tokio::test]
-async fn ws_auth_revocation_hitl_scope_enforcement_and_idempotency_conflict() {
+async fn ws_auth_revocation_cross_tenant_isolation_resume_and_idempotency() {
     let (host, state) = spawn_server().await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let now = now_unix_ms();
 
-    // Observer token WITHOUT `interaction:respond` scope (Threat T-15)
-    let obs_claims = SessionClaims {
+    // Victim stream owned by tenant A (`t_ws`, `sess_ws`) with `control` scope (no `interaction:respond`)
+    let claims_a = SessionClaims {
         tenant_id: "t_ws".into(),
-        subject_id: "u_obs".into(),
+        subject_id: "u_a".into(),
         session_id: "sess_ws".into(),
-        scopes: vec!["stream:read".into()],
-        jti: "jti_obs".into(),
+        scopes: vec!["stream:read".into(), "control".into()],
+        jti: "jti_a".into(),
         exp_ms: now + 60_000,
     };
-    let tok = state.auth.mint_session_token(&obs_claims);
+    let tok_a = state.auth.mint_session_token(&claims_a);
+
+    // Attacker token from tenant B WITH `control` scope (tests B1 & B2!)
+    let claims_b = SessionClaims {
+        tenant_id: "t_evil".into(),
+        subject_id: "u_evil".into(),
+        session_id: "sess_evil".into(),
+        scopes: vec!["stream:read".into(), "control".into()],
+        jti: "jti_evil".into(),
+        exp_ms: now + 60_000,
+    };
+    let tok_b = state.auth.mint_session_token(&claims_b);
 
     state
         .router
@@ -203,8 +241,22 @@ async fn ws_auth_revocation_hitl_scope_enforcement_and_idempotency_conflict() {
             depth: 0,
         })
         .unwrap();
-    let fence = state.fence_for_session("sess_ws");
-    fence.register_hitl(PendingInteraction {
+    for i in 1..=3 {
+        state
+            .router
+            .publish_payload(
+                "s_ws_1",
+                "text.delta",
+                json!({ "message_id": "m_1", "text": format!("msg_{i}") }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    let fence_a = state.fence_for_session("t_ws", "sess_ws");
+    fence_a.register_hitl(PendingInteraction {
         interaction_id: "int_1".into(),
         interaction_nonce: "nonce_1".into(),
         stream_id: "s_ws_1".into(),
@@ -219,10 +271,10 @@ async fn ws_auth_revocation_hitl_scope_enforcement_and_idempotency_conflict() {
 
     let mut req = format!("ws://{host}/v1/ws").into_client_request().unwrap();
     req.headers_mut()
-        .insert("Authorization", format!("Bearer {tok}").parse().unwrap());
+        .insert("Authorization", format!("Bearer {tok_a}").parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
 
-    // Handshake
+    // Handshake -> hello.ack now includes initial signed resume_token AND random conn_id!
     ws.send(WsMsg::Text(
         json!({
             "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
@@ -240,8 +292,93 @@ async fn ws_auth_revocation_hitl_scope_enforcement_and_idempotency_conflict() {
     )
     .unwrap();
     assert_eq!(ack.event_type, "hello.ack");
+    let conn_id_a = ack.payload["connection_id"].as_str().unwrap().to_string();
+    assert!(conn_id_a.starts_with("conn_") && conn_id_a.len() >= 30);
+    let initial_rt = ack.payload["resume_token"].as_str().unwrap().to_string();
 
-    // 1. Read-only observer tries to approve HITL -> rejected with policy_blocked!
+    // B1 test: Attacker B attempts POST /v1/control control.cancel on Victim A's stream -> policy_blocked & stream stays open!
+    let evil_cancel = Request::builder()
+        .method("POST")
+        .uri(format!("http://{host}/v1/control"))
+        .header("Authorization", format!("Bearer {tok_b}"))
+        .body(Full::new(Bytes::from(
+            json!({
+                "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
+                "type": "control.cancel", "idempotency_key": "evil_cancel_1",
+                "payload": { "target_stream_id": "s_ws_1", "cancel_children": true }
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    let evil_cancel_resp = client.request(evil_cancel).await.unwrap();
+    let evil_cancel_body = String::from_utf8(
+        evil_cancel_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(evil_cancel_body.contains("policy_blocked"));
+    assert!(!fence_a.is_stream_cancelled("s_ws_1"));
+
+    // B2 test: Attacker B attempts POST /v1/control control.pause targeting Victim A's connection_id -> 403 Forbidden!
+    let evil_pause = Request::builder()
+        .method("POST")
+        .uri(format!("http://{host}/v1/control"))
+        .header("Authorization", format!("Bearer {tok_b}"))
+        .body(Full::new(Bytes::from(
+            json!({
+                "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
+                "type": "control.pause", "idempotency_key": "evil_pause_1",
+                "payload": {
+                    "connection_id": conn_id_a, "connection_gen": "1",
+                    "target_stream_id": "s_ws_1", "control_seq": "1"
+                }
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    assert_eq!(client.request(evil_pause).await.unwrap().status(), 403);
+
+    // S3 test: Real resume.request with initial hello.ack resume_token replays seq 2..3 + idempotent retry works!
+    let resume_frame = json!({
+        "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
+        "type": "resume.request", "idempotency_key": "idem_resume_1",
+        "payload": {
+            "page_index": 0, "total_pages": 1,
+            "resume_token": initial_rt,
+            "cursors": [{ "stream_id": "s_ws_1", "epoch": "1", "last_seq": "1" }]
+        }
+    });
+    ws.send(WsMsg::Text(resume_frame.to_string().into()))
+        .await
+        .unwrap();
+    let mut saw_resume_res = false;
+    let mut replayed_seqs = Vec::new();
+    for _ in 0..4 {
+        let msg = decode_envelope_str(
+            ws.next().await.unwrap().unwrap().to_text().unwrap(),
+            ProtocolLimits::default(),
+        )
+        .unwrap();
+        if msg.event_type == "resume.result" {
+            assert_eq!(msg.payload["results"][0]["status"], "replayed");
+            assert!(msg.payload["next_resume_token"].as_str().is_some());
+            saw_resume_res = true;
+        } else if msg.event_type == "text.delta" {
+            replayed_seqs.push(msg.seq.0);
+        }
+        if saw_resume_res && replayed_seqs.len() == 2 {
+            break;
+        }
+    }
+    assert!(saw_resume_res);
+    assert_eq!(replayed_seqs, vec![2, 3]);
+
+    // 1. User A WITHOUT `interaction:respond` scope tries to approve HITL -> policy_blocked!
     ws.send(WsMsg::Text(
         json!({
             "v": 1, "stream_id": "s_ws_1", "run_id": "r_ws_1", "epoch": "1", "seq": "0",
@@ -313,5 +450,5 @@ async fn ws_auth_revocation_hitl_scope_enforcement_and_idempotency_conflict() {
     assert_eq!(revoked.event_type, "error");
     assert_eq!(revoked.payload["class"], "auth_revoked");
     assert_eq!(revoked.payload["reauth_required"], true);
-    assert!(fence.is_stream_cancelled("s_ws_1"));
+    assert!(fence_a.is_stream_cancelled("s_ws_1"));
 }

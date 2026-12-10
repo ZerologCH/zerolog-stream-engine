@@ -56,6 +56,7 @@ pub fn is_ipv4_forbidden(ip: Ipv4Addr) -> bool {
         || o[0] == 0                      // 0.0.0.0/8 ("this network")
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
         || o[0] >= 240 // 240.0.0.0/4 reserved
 }
 
@@ -74,29 +75,44 @@ pub fn is_ipv6_forbidden(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x0064 && seg[1] == 0xff9b {
         return true;
     }
+    // 6to4 (2002::/16 — embeds IPv4 in segments 1..2) & Teredo (2001:0000::/32)
+    if seg[0] == 0x2002 || (seg[0] == 0x2001 && seg[1] == 0x0000) {
+        return true;
+    }
     ip.is_loopback()                      // ::1
         || ip.is_unspecified()            // ::
         || ip.is_multicast()              // ff00::/8
         || (seg[0] & 0xfe00) == 0xfc00    // fc00::/7 Unique Local Address (ULA)
         || (seg[0] & 0xffc0) == 0xfe80    // fe80::/10 Link-Local
+        || (seg[0] & 0xffc0) == 0xfec0    // fec0::/10 deprecated site-local
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
 }
 
 fn is_obfuscated_ip_host(host: &str) -> bool {
-    // Reject single-integer decimal IPs (e.g., 2130706433) or hex/octal IPv4 components (0177.0.0.1, 0x7f.0.0.1)
-    if host.bytes().all(|b| b.is_ascii_digit()) && !host.is_empty() {
+    // Reject single-integer decimal IPs (e.g. 2130706433) or single-label hex integer (0x7f000001)
+    // WITHOUT falsely rejecting legitimate domains like `0xide.com`.
+    if host.is_empty() {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    if host.starts_with("0x") || host.starts_with("0X") {
+    if !host.contains('.')
+        && (host.starts_with("0x") || host.starts_with("0X"))
+        && host.len() > 2
+        && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return true;
     }
     let parts: Vec<&str> = host.split('.').collect();
     if parts.len() >= 2
         && parts.len() <= 4
         && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'x' || b == b'X')
+            if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+            }
         })
     {
         for p in &parts {
@@ -159,8 +175,11 @@ pub async fn validate_and_pin_upstream(
     }
 
     // Check literal IP immediately before allowlist/DNS
+    // Note: `allow_loopback_for_local_test` ONLY exempts loopback (`127.0.0.0/8`, `::1`);
+    // private/metadata/link-local/NAT64 ranges remain strictly forbidden even in test mode!
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if !allow_loopback_for_local_test && is_ip_forbidden(ip) {
+        let allowed_local = allow_loopback_for_local_test && ip.is_loopback();
+        if !allowed_local && is_ip_forbidden(ip) {
             return Err(SsrfError::ForbiddenIp(ip));
         }
     }
@@ -181,7 +200,8 @@ pub async fn validate_and_pin_upstream(
         return Err(SsrfError::DnsFailed("no addresses returned".into()));
     }
     for addr in &addrs {
-        if !allow_loopback_for_local_test && is_ip_forbidden(addr.ip()) {
+        let allowed_local = allow_loopback_for_local_test && addr.ip().is_loopback();
+        if !allowed_local && is_ip_forbidden(addr.ip()) {
             return Err(SsrfError::ForbiddenIp(addr.ip()));
         }
     }
@@ -193,4 +213,24 @@ pub async fn validate_and_pin_upstream(
         path_and_query,
         pinned_addr: addrs[0],
     })
+}
+
+/// Connect directly to the DNS-pinned `SocketAddr` after SSRF validation (prevents DNS rebinding
+/// and enforces connect timeout; caller MUST disable HTTP redirects!).
+pub async fn connect_validated_upstream(
+    raw_url: &str,
+    allowed_hosts: &[String],
+    allow_loopback_for_local_test: bool,
+    connect_timeout: std::time::Duration,
+) -> Result<(ValidatedUpstream, tokio::net::TcpStream), SsrfError> {
+    let validated =
+        validate_and_pin_upstream(raw_url, allowed_hosts, allow_loopback_for_local_test).await?;
+    let stream = tokio::time::timeout(
+        connect_timeout,
+        tokio::net::TcpStream::connect(validated.pinned_addr),
+    )
+    .await
+    .map_err(|_| SsrfError::DnsFailed("upstream connect timeout".into()))?
+    .map_err(|e| SsrfError::DnsFailed(format!("upstream tcp connect: {e}")))?;
+    Ok((validated, stream))
 }
