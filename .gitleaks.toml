@@ -1,0 +1,4 @@
+title = "ZeroLog Streaming Suite Gitleaks Config"
+
+[extend]
+useDefault = true

@@ -1,0 +1,28 @@
+# Caddy v2 reference configuration for ZeroLog Stream Engine (ZSE)
+# Native WebSocket upgrade, immediate SSE flush (`flush_interval -1`), no compression on streams,
+# internal-only /metrics access.
+
+stream.example.com {
+    @metrics path /metrics
+    handle @metrics {
+        @blocked not remote_ip 127.0.0.1 ::1
+        respond @blocked 403
+        reverse_proxy 127.0.0.1:8090
+    }
+
+    @streaming path /v1/ws /v1/stream /v1/compat/*
+    handle @streaming {
+        reverse_proxy 127.0.0.1:8090 {
+            flush_interval -1
+            header_up X-Forwarded-Proto {scheme}
+            transport http {
+                read_timeout 300s
+                write_timeout 300s
+            }
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8090
+    }
+}

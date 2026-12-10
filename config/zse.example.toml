@@ -1,0 +1,55 @@
+# ZeroLog Stream Engine (ZSE) — Example Production Configuration
+# Zero secrets in config files; provide ZSE_SIGNING_SECRET via secure environment / key service.
+
+bind_addr = "127.0.0.1:8090"
+# Separate internal/localhost ops listener recommended for /metrics (Threat T-20):
+# ops_bind_addr = "127.0.0.1:9091"
+
+allowed_origins = [
+  "http://127.0.0.1:5173",
+  "http://localhost:5173",
+]
+
+allowed_upstream_hosts = [
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "openrouter.ai",
+]
+
+# Enable strict no-replay mode (RAM-only immediate release, no resume ring retention)
+privacy_disable_replay = false
+
+[limits]
+max_frame_bytes = 65536
+per_stream_log_bytes = 131072
+per_tenant_log_bytes = 33554432
+global_log_bytes = 67108864
+replay_ttl_secs = 30
+max_connections = 4096
+max_connections_per_tenant = 1024
+max_streams_per_session = 2048
+max_subscriptions_per_connection = 1024
+max_subagent_depth = 64
+drr_quantum_bytes = 16384
+drr_max_events_per_turn = 64
+heartbeat_ms = 10000
+pre_auth_deadline_ms = 5000
+pre_auth_max_frame_bytes = 4096
+per_frame_send_deadline_ms = 2000
+max_revocation_feed_staleness_secs = 30
+max_idempotency_keys_per_session = 4096
+idempotency_ttl_secs = 600
+
+[timeouts]
+connect_timeout_ms = 5000
+ttft_timeout_ms = 30000
+inter_token_timeout_ms = 15000
+max_hitl_wait_ms = 600000
+
+[budgets]
+max_output_bytes = 4194304
+max_estimated_tokens = 65536
+max_wall_duration_secs = 1800
+repetition_window_chars = 64
+repetition_max_repeats = 8

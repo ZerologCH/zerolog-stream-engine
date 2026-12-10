@@ -1,0 +1,16 @@
+[package]
+name = "zse-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ZeroLog Stream Engine trace recorder & deterministic replay CLI (zse-trace / zse-replay) with automatic auth.* redaction."
+
+[dependencies]
+zerolog-stream-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "zse-trace"
+path = "src/main.rs"

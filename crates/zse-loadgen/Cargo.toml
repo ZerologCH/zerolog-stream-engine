@@ -1,0 +1,23 @@
+[package]
+name = "zse-loadgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Open-loop multi-topology load generator and benchmark suite for ZeroLog Stream Engine (ZSE)."
+
+[dependencies]
+zse-core = { path = "../zse-core" }
+zse-server = { path = "../zse-server" }
+zerolog-stream-protocol.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[[bin]]
+name = "zse-loadgen"
+path = "src/main.rs"

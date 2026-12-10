@@ -1,0 +1,32 @@
+# Traefik v3 dynamic reference configuration for ZeroLog Stream Engine (ZSE)
+# IMPORTANT: Do NOT attach Traefik's `buffering` or `compress` middlewares to /v1/ws or /v1/stream.
+
+http:
+  routers:
+    zse-stream:
+      rule: "Host(`stream.example.com`) && (PathPrefix(`/v1/ws`) || PathPrefix(`/v1/stream`) || PathPrefix(`/v1/control`) || PathPrefix(`/v1/auth/`))"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: zse-service
+      middlewares:
+        - zse-no-buffer-headers
+
+  middlewares:
+    zse-no-buffer-headers:
+      headers:
+        customResponseHeaders:
+          X-Accel-Buffering: "no"
+          Cache-Control: "private, no-store, no-transform"
+
+  services:
+    zse-service:
+      loadBalancer:
+        responseForwarding:
+          flushInterval: "1ms"
+        servers:
+          - url: "http://127.0.0.1:8090"
+        healthCheck:
+          path: "/readyz"
+          interval: "5s"
+          timeout: "2s"
