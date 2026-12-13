@@ -137,6 +137,9 @@ pub enum ResumeDecision {
 
 pub struct StreamRouter {
     shards: Vec<Mutex<HashMap<String, StreamEntry>>>,
+    /// O(1) index of active (non-closed) streams per `(tenant_id, session_id)`.
+    /// Lock order: ALWAYS acquire a shard lock BEFORE `session_active_counts` (never reverse).
+    session_active_counts: Mutex<HashMap<(String, String), usize>>,
     accounting: Arc<MemoryAccounting>,
     limits: RuntimeLimits,
     privacy_disable_replay: bool,
@@ -162,6 +165,7 @@ impl StreamRouter {
         }
         Arc::new(Self {
             shards,
+            session_active_counts: Mutex::new(HashMap::new()),
             accounting,
             limits,
             privacy_disable_replay,
@@ -205,6 +209,7 @@ impl StreamRouter {
             }
             return Ok(existing.epoch);
         }
+        let session_key = (meta.tenant_id.clone(), meta.session_id.clone());
         let entry = StreamEntry {
             meta: meta.clone(),
             epoch: 1,
@@ -218,6 +223,13 @@ impl StreamRouter {
             subscriber_wakers: Vec::new(),
         };
         shard.insert(meta.stream_id, entry);
+        {
+            let mut counts = self
+                .session_active_counts
+                .lock()
+                .expect("session_active_counts mutex");
+            *counts.entry(session_key).or_insert(0) += 1;
+        }
         self.active_streams_count.fetch_add(1, Ordering::Relaxed);
         Ok(1)
     }
@@ -238,21 +250,35 @@ impl StreamRouter {
         shard.get(stream_id).is_some_and(|e| !e.closed)
     }
 
-    /// Count active (non-closed) streams owned by a session (cumulative session quota check).
+    /// O(1) count of active (non-closed) streams owned by a session (cumulative session quota & GC).
     pub fn session_active_stream_count(&self, tenant_id: &str, session_id: &str) -> usize {
-        let mut count = 0usize;
-        for shard_lock in &self.shards {
-            let shard = shard_lock.lock().expect("shard mutex");
-            for entry in shard.values() {
-                if !entry.closed
-                    && entry.meta.tenant_id == tenant_id
-                    && entry.meta.session_id == session_id
-                {
-                    count += 1;
-                }
+        let counts = self
+            .session_active_counts
+            .lock()
+            .expect("session_active_counts mutex");
+        counts
+            .get(&(tenant_id.to_string(), session_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn decrement_session_active_count(&self, tenant_id: &str, session_id: &str) {
+        let mut counts = self
+            .session_active_counts
+            .lock()
+            .expect("session_active_counts mutex");
+        let key = (tenant_id.to_string(), session_id.to_string());
+        if let Some(c) = counts.get_mut(&key) {
+            if *c <= 1 {
+                counts.remove(&key);
+            } else {
+                *c -= 1;
             }
         }
-        count
+        if counts.capacity() > 256 && counts.len().saturating_mul(4) < counts.capacity() {
+            let target = counts.len().max(64);
+            counts.shrink_to(target);
+        }
     }
 
     /// Return all active stream IDs owned by `(tenant_id, session_id)` (for atomic `abort_all`).
@@ -771,6 +797,10 @@ impl StreamRouter {
                 if !entry.closed {
                     entry.closed = true;
                     entry.closed_at = Some(Instant::now());
+                    self.decrement_session_active_count(
+                        &entry.meta.tenant_id,
+                        &entry.meta.session_id,
+                    );
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
                     self.closed_streams_count.fetch_add(1, Ordering::Relaxed);
                     self.evict_backoff_until_ms.store(0, Ordering::Relaxed);
@@ -796,6 +826,7 @@ impl StreamRouter {
             let mut shard = self.shards[idx].lock().expect("shard mutex");
             if let Some(mut e) = shard.remove(stream_id) {
                 if !e.closed {
+                    self.decrement_session_active_count(&e.meta.tenant_id, &e.meta.session_id);
                     self.active_streams_count.fetch_sub(1, Ordering::Relaxed);
                 } else {
                     self.closed_streams_count.fetch_sub(1, Ordering::Relaxed);

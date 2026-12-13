@@ -11,7 +11,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use zerolog_stream_protocol::{decode_envelope_str, ProtocolLimits, SseFrameDecoder};
+use zerolog_stream_protocol::{
+    decode_envelope_str, decode_frame_or_batch_str, ProtocolLimits, SseFrameDecoder,
+};
 use zse_core::auth::{now_unix_ms, SessionClaims};
 use zse_core::config::EngineConfig;
 use zse_core::fence::PendingInteraction;
@@ -583,4 +585,177 @@ fn fence_pruning_preserves_live_children_and_control_seq() {
     assert!(cascade.contains(&"p_closed".to_string()));
     assert!(cascade.contains(&"mid_closed".to_string()));
     assert!(cascade.contains(&"c_still_live".to_string()));
+}
+
+#[test]
+fn router_o1_session_active_stream_count_accuracy() {
+    use zse_core::accounting::MemoryAccounting;
+    use zse_core::config::RuntimeLimits;
+    use zse_core::log_router::StreamRouter;
+
+    let limits = RuntimeLimits::default();
+    let acc = MemoryAccounting::new();
+    let router = StreamRouter::new(acc, limits, false);
+
+    let mk = |id: &str, t: &str, s: &str| StreamMeta {
+        stream_id: id.into(),
+        run_id: format!("r_{id}"),
+        root_run_id: None,
+        parent_stream_id: None,
+        tenant_id: t.into(),
+        session_id: s.into(),
+        required_scope: "stream".into(),
+        depth: 0,
+    };
+
+    assert_eq!(router.session_active_stream_count("t1", "s1"), 0);
+    router.open_stream(mk("st_1", "t1", "s1")).unwrap();
+    router.open_stream(mk("st_2", "t1", "s1")).unwrap();
+    // Duplicate open by same owner is idempotent -> count stays 2
+    router.open_stream(mk("st_2", "t1", "s1")).unwrap();
+    router.open_stream(mk("st_3", "t2", "s1")).unwrap();
+    assert_eq!(router.session_active_stream_count("t1", "s1"), 2);
+    assert_eq!(router.session_active_stream_count("t2", "s1"), 1);
+
+    // Close st_1 twice -> decrements only once
+    router.close_stream("st_1");
+    router.close_stream("st_1");
+    assert_eq!(router.session_active_stream_count("t1", "s1"), 1);
+
+    // Purge already-closed st_1 -> active count unchanged
+    router.purge_stream("st_1");
+    assert_eq!(router.session_active_stream_count("t1", "s1"), 1);
+
+    // Purge still-active st_2 -> active count drops to 0
+    router.purge_stream("st_2");
+    assert_eq!(router.session_active_stream_count("t1", "s1"), 0);
+    assert_eq!(router.session_active_stream_count("t2", "s1"), 1);
+
+    router.close_stream("st_3");
+    assert_eq!(router.session_active_stream_count("t2", "s1"), 0);
+}
+
+#[tokio::test]
+async fn ws_batch_frames_negotiation_and_coalescing() {
+    let (host, state) = spawn_server().await;
+    let now = now_unix_ms();
+    let claims = SessionClaims {
+        tenant_id: "t_batch".into(),
+        subject_id: "u_batch".into(),
+        session_id: "sess_batch".into(),
+        scopes: vec!["stream:read".into()],
+        jti: "jti_batch".into(),
+        exp_ms: now + 60_000,
+    };
+    let tok = state.auth.mint_session_token(&claims);
+
+    state
+        .router
+        .open_stream(StreamMeta {
+            stream_id: "s_batch_1".into(),
+            run_id: "r_batch_1".into(),
+            root_run_id: None,
+            parent_stream_id: None,
+            tenant_id: "t_batch".into(),
+            session_id: "sess_batch".into(),
+            required_scope: "stream:read".into(),
+            depth: 0,
+        })
+        .unwrap();
+    for i in 1..=12 {
+        state
+            .router
+            .publish_payload(
+                "s_batch_1",
+                "text.delta",
+                json!({ "message_id": "m_b", "text": format!("tok_{i} ") }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    let mut req = format!("ws://{host}/v1/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {tok}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    ws.send(WsMsg::Text(
+        json!({
+            "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
+            "type": "hello",
+            "payload": {
+                "versions": [1],
+                "codecs": ["json"],
+                "required_features": [],
+                "optional_features": ["batch_frames"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let ack = decode_envelope_str(
+        ws.next().await.unwrap().unwrap().to_text().unwrap(),
+        ProtocolLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(ack.event_type, "hello.ack");
+    let accepted = ack.payload["accepted_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        accepted.contains(&"batch_frames"),
+        "expected batch_frames in accepted_features, got {accepted:?}"
+    );
+    let rt = ack.payload["resume_token"].as_str().unwrap().to_string();
+
+    ws.send(WsMsg::Text(
+        json!({
+            "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
+            "type": "resume.request",
+            "idempotency_key": "batch_resume_1",
+            "payload": {
+                "resume_token": rt,
+                "page_index": 0,
+                "total_pages": 1,
+                "cursors": [{ "stream_id": "s_batch_1", "epoch": "1", "last_seq": "0" }]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut received_seqs = Vec::new();
+    let mut saw_coalesced_array = false;
+    while received_seqs.len() < 12 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("ws frame timeout")
+            .unwrap()
+            .unwrap();
+        let txt = msg.to_text().unwrap();
+        if txt.starts_with('[') {
+            saw_coalesced_array = true;
+        }
+        let envs = decode_frame_or_batch_str(txt, ProtocolLimits::default()).unwrap();
+        for env in envs {
+            if env.event_type == "text.delta" && env.stream_id == "s_batch_1" {
+                received_seqs.push(env.seq.as_u64());
+            }
+        }
+    }
+    assert!(
+        saw_coalesced_array,
+        "expected at least one coalesced JSON batch array frame over WS"
+    );
+    assert_eq!(received_seqs, (1..=12).collect::<Vec<u64>>());
 }

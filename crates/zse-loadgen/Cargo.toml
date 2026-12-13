@@ -8,8 +8,8 @@ repository.workspace = true
 description = "Open-loop multi-topology load generator and benchmark suite for ZeroLog Stream Engine (ZSE)."
 
 [dependencies]
-zse-core = { path = "../zse-core", version = "0.1.0" }
-zse-server = { path = "../zse-server", version = "0.1.0" }
+zse-core = { path = "../zse-core", version = "0.2.0" }
+zse-server = { path = "../zse-server", version = "0.2.0" }
 zerolog-stream-protocol.workspace = true
 axum.workspace = true
 futures-util.workspace = true

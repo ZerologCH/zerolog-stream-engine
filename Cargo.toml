@@ -8,14 +8,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/zerologch/zerolog-stream-engine"
 
 [workspace.dependencies]
-zerolog-stream-protocol = { path = "../zerolog-stream-protocol/rust", version = "0.1.0" }
+zerolog-stream-protocol = { path = "../zerolog-stream-protocol/rust", version = "0.2.0" }
 axum = { version = "0.8", features = ["ws", "json", "tokio", "http1", "http2"] }
 bytes = "1.10"
 futures-util = "0.3"

@@ -263,6 +263,7 @@ impl AppState {
                 "paginated_resume".into(),
                 "in_band_auth_refresh".into(),
                 "terminal_coalescing".into(),
+                "batch_frames".into(),
             ],
             max_frame_bytes: self.config.limits.max_frame_bytes,
             min_heartbeat_ms: 1_000,
@@ -428,6 +429,24 @@ fn make_conn_envelope(event_type: &str, payload: Value) -> String {
         r#"{"v":1,"stream_id":"_conn","run_id":"_conn","epoch":"0","seq":"0","type":"error","payload":{"code":"ZSP_E_INTERNAL","class":"fatal_session","retryable":false,"message":"Control envelope encoding failed.","scope":"connection"}}"#
             .to_string()
     })
+}
+
+/// Coalesces 1..=N validated ZSP JSON frames into a single zero-copy WebSocket text payload
+/// (standalone object for len==1, normative ZSP JSON array batch for len>1).
+fn encode_coalesced_ws_payload(pending: &mut Vec<Utf8Bytes>, exact_bytes: usize) -> Utf8Bytes {
+    if pending.len() == 1 {
+        return pending.pop().expect("non-empty batch");
+    }
+    let mut out = String::with_capacity(exact_bytes.max(2));
+    out.push('[');
+    for (idx, frame) in pending.drain(..).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(frame.as_str());
+    }
+    out.push(']');
+    out.into()
 }
 
 async fn ws_handler(
@@ -967,6 +986,15 @@ async fn handle_ws_connection(
     let mut heartbeat_tick = tokio::time::interval_at(tokio::time::Instant::now() + hb_dur, hb_dur);
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let send_deadline = Duration::from_millis(state.config.limits.per_frame_send_deadline_ms);
+    let batch_frames_enabled = negotiated
+        .accepted_features
+        .iter()
+        .any(|f| f == "batch_frames");
+    let proto_limits = ProtocolLimits::default();
+    let max_batch_events = proto_limits.max_batch_events;
+    let max_batch_bytes = proto_limits
+        .max_batch_bytes
+        .min(negotiated.max_frame_bytes.saturating_mul(4));
     let conn_wake = Arc::new(Notify::new());
     let mut drain_rx = state.drain_tx.subscribe();
     let mut rev_watchdog = tokio::time::interval(Duration::from_millis(100));
@@ -1045,9 +1073,37 @@ async fn handle_ws_connection(
             // Hold TrackedFrame Arcs until flush() completes so last-owner memory accounting
             // accurately covers frames sitting inside the WebSocket write buffer (Opus #7)!
             let mut in_flight_frames: Vec<Arc<TrackedFrame>> = Vec::with_capacity(items.len());
+            let mut pending_batch: Vec<Utf8Bytes> = if batch_frames_enabled {
+                Vec::with_capacity(items.len().min(max_batch_events))
+            } else {
+                Vec::new()
+            };
+            let mut pending_batch_bytes: usize = 0;
 
             for item in items {
+                // Drain any newly arrived emergency control frames immediately (flushing pending data batch first).
                 while let Ok(em) = emergency_rx.try_recv() {
+                    if !pending_batch.is_empty() {
+                        if auth_state.check_write_boundary(&state.revocations).is_err() {
+                            closed_transport = true;
+                            break;
+                        }
+                        let payload =
+                            encode_coalesced_ws_payload(&mut pending_batch, pending_batch_bytes);
+                        pending_batch_bytes = 0;
+                        match tokio::time::timeout(
+                            send_deadline,
+                            ws_tx.feed(Message::Text(payload)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => fed_any = true,
+                            _ => {
+                                closed_transport = true;
+                                break;
+                            }
+                        }
+                    }
                     if auth_state.check_write_boundary(&state.revocations).is_err() {
                         closed_transport = true;
                         break;
@@ -1069,17 +1125,125 @@ async fn handle_ws_connection(
                     closed_transport = true;
                     break;
                 }
-                let wire_utf8: Utf8Bytes = match item {
-                    ScheduledItem::EmergencyControl(txt) => txt.into(),
+                match item {
                     ScheduledItem::DataFrame(frame) => {
                         state.metrics.observe_scheduler_lag_us(
                             frame.enqueued_at.elapsed().as_micros() as u64,
                         );
                         let bytes = frame.wire_json.clone();
                         in_flight_frames.push(frame);
-                        match Utf8Bytes::try_from(bytes) {
-                            Ok(u) => u,
-                            Err(_) => continue,
+                        let wire_utf8 = match Utf8Bytes::try_from(bytes) {
+                            Ok(u) if !u.is_empty() => u,
+                            _ => continue,
+                        };
+                        if batch_frames_enabled {
+                            let added_bytes = if pending_batch.is_empty() {
+                                2 + wire_utf8.len()
+                            } else {
+                                1 + wire_utf8.len()
+                            };
+                            if !pending_batch.is_empty()
+                                && (pending_batch.len() >= max_batch_events
+                                    || pending_batch_bytes.saturating_add(added_bytes)
+                                        > max_batch_bytes)
+                            {
+                                let payload = encode_coalesced_ws_payload(
+                                    &mut pending_batch,
+                                    pending_batch_bytes,
+                                );
+                                pending_batch_bytes = 0;
+                                match tokio::time::timeout(
+                                    send_deadline,
+                                    ws_tx.feed(Message::Text(payload)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => fed_any = true,
+                                    _ => {
+                                        closed_transport = true;
+                                        break;
+                                    }
+                                }
+                                if auth_state.check_write_boundary(&state.revocations).is_err() {
+                                    closed_transport = true;
+                                    break;
+                                }
+                            }
+                            if wire_utf8.len().saturating_add(2) > max_batch_bytes {
+                                match tokio::time::timeout(
+                                    send_deadline,
+                                    ws_tx.feed(Message::Text(wire_utf8)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => fed_any = true,
+                                    _ => {
+                                        closed_transport = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let delta = if pending_batch.is_empty() {
+                                    2 + wire_utf8.len()
+                                } else {
+                                    1 + wire_utf8.len()
+                                };
+                                pending_batch_bytes = pending_batch_bytes.saturating_add(delta);
+                                pending_batch.push(wire_utf8);
+                            }
+                        } else {
+                            match tokio::time::timeout(
+                                send_deadline,
+                                ws_tx.feed(Message::Text(wire_utf8)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => fed_any = true,
+                                _ => {
+                                    closed_transport = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ScheduledItem::EmergencyControl(txt) => {
+                        if !pending_batch.is_empty() {
+                            let payload = encode_coalesced_ws_payload(
+                                &mut pending_batch,
+                                pending_batch_bytes,
+                            );
+                            pending_batch_bytes = 0;
+                            match tokio::time::timeout(
+                                send_deadline,
+                                ws_tx.feed(Message::Text(payload)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => fed_any = true,
+                                _ => {
+                                    closed_transport = true;
+                                    break;
+                                }
+                            }
+                            if auth_state.check_write_boundary(&state.revocations).is_err() {
+                                closed_transport = true;
+                                break;
+                            }
+                        }
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        match tokio::time::timeout(
+                            send_deadline,
+                            ws_tx.feed(Message::Text(txt.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => fed_any = true,
+                            _ => {
+                                closed_transport = true;
+                                break;
+                            }
                         }
                     }
                     ScheduledItem::StreamGap {
@@ -1087,8 +1251,31 @@ async fn handle_ws_connection(
                         expected_seq,
                         oldest_available,
                     } => {
+                        if !pending_batch.is_empty() {
+                            let payload = encode_coalesced_ws_payload(
+                                &mut pending_batch,
+                                pending_batch_bytes,
+                            );
+                            pending_batch_bytes = 0;
+                            match tokio::time::timeout(
+                                send_deadline,
+                                ws_tx.feed(Message::Text(payload)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => fed_any = true,
+                                _ => {
+                                    closed_transport = true;
+                                    break;
+                                }
+                            }
+                            if auth_state.check_write_boundary(&state.revocations).is_err() {
+                                closed_transport = true;
+                                break;
+                            }
+                        }
                         // Emit on `_conn` (epoch=0, seq=0) so it NEVER collides with lost stream seq (Opus #12!)
-                        make_conn_envelope(
+                        let gap_utf8: Utf8Bytes = make_conn_envelope(
                             "error",
                             json!({
                                 "code": "ZSP_E_GAP_UNRECOVERABLE",
@@ -1098,22 +1285,36 @@ async fn handle_ws_connection(
                                 "scope": "stream"
                             }),
                         )
-                        .into()
+                        .into();
+                        match tokio::time::timeout(
+                            send_deadline,
+                            ws_tx.feed(Message::Text(gap_utf8)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => fed_any = true,
+                            _ => {
+                                closed_transport = true;
+                                break;
+                            }
+                        }
                     }
                     ScheduledItem::StreamClosed(_) | ScheduledItem::StreamEpochReset { .. } => {
                         continue
                     }
-                };
-                if wire_utf8.is_empty() {
-                    continue;
                 }
-                match tokio::time::timeout(send_deadline, ws_tx.feed(Message::Text(wire_utf8)))
-                    .await
-                {
-                    Ok(Ok(())) => fed_any = true,
-                    _ => {
-                        closed_transport = true;
-                        break;
+            }
+            if !closed_transport && !pending_batch.is_empty() {
+                if auth_state.check_write_boundary(&state.revocations).is_err() {
+                    closed_transport = true;
+                } else {
+                    let payload =
+                        encode_coalesced_ws_payload(&mut pending_batch, pending_batch_bytes);
+                    match tokio::time::timeout(send_deadline, ws_tx.feed(Message::Text(payload)))
+                        .await
+                    {
+                        Ok(Ok(())) => fed_any = true,
+                        _ => closed_transport = true,
                     }
                 }
             }

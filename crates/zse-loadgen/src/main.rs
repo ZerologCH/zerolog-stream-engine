@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use zerolog_stream_protocol::{decode_envelope_str, ApplyOutcome, ProtocolLimits, StreamTracker};
+use zerolog_stream_protocol::{
+    decode_envelope_str, decode_frame_or_batch_str, ApplyOutcome, ProtocolLimits, StreamTracker,
+};
 use zse_core::auth::{now_unix_ms, SessionClaims};
 use zse_core::config::EngineConfig;
 use zse_core::log_router::StreamMeta;
@@ -130,6 +132,7 @@ async fn run_topology_profile(
     payload_bytes: usize,
     test_auth_refresh: bool,
     test_control_latency: bool,
+    batch_frames: bool,
 ) -> ProfileSummary {
     let secret = b"loadgen-local-test-signing-key-32b".to_vec();
     // Production 128 KiB per-stream log cap (ADR-0005 X2)
@@ -262,13 +265,18 @@ async fn run_topology_profile(
                 .await
                 .expect("ws connect");
 
+            let optional_features: Vec<&str> = if batch_frames {
+                vec!["batch_frames"]
+            } else {
+                vec![]
+            };
             let hello = json!({
                 "v": 1, "stream_id": "_conn", "run_id": "_conn", "epoch": "0", "seq": "0",
                 "type": "hello",
                 "payload": {
                     "versions": [1], "codecs": ["json"],
                     "required_features": ["paginated_resume", "in_band_auth_refresh"],
-                    "optional_features": [], "max_frame_bytes": 65536, "heartbeat_ms": 10000
+                    "optional_features": optional_features, "max_frame_bytes": 65536, "heartbeat_ms": 10000
                 }
             });
             ws.send(WsMsg::Text(hello.to_string().into())).await.unwrap();
@@ -340,52 +348,54 @@ async fn run_topology_profile(
                 };
                 let Ok(txt) = msg.to_text() else { continue };
                 brx.fetch_add(txt.len() as u64, Ordering::Relaxed);
-                let env = decode_envelope_str(txt, ProtocolLimits::default()).expect("valid ZSP");
-                if env.event_type == "auth.ack" {
-                    aack.store(true, Ordering::Release);
-                    continue;
-                }
-                if env.event_type == "control.ack" {
-                    if let Some(t0) = ctrl_sent_at.take() {
-                        clat.lock().await.push(t0.elapsed().as_micros() as u64);
-                    }
-                    continue;
-                }
-                if env.event_type == "error" && env.payload["class"] == "gap_unrecoverable" {
-                    gp.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if env.event_type == "text.delta" {
-                    if !owned_set.contains(&env.stream_id) {
-                        obad.fetch_add(1, Ordering::Relaxed);
+                let envs = decode_frame_or_batch_str(txt, ProtocolLimits::default()).expect("valid ZSP");
+                for env in envs {
+                    if env.event_type == "auth.ack" {
+                        aack.store(true, Ordering::Release);
                         continue;
                     }
-                    match tracker.observe(&env) {
-                        ApplyOutcome::Apply => {
-                            if let Some(t) = env.payload["text"].as_str() {
-                                if let Some(h) = hashers.get_mut(&env.stream_id) {
-                                    h.update(t.as_bytes());
-                                    h.update(b"\n");
+                    if env.event_type == "control.ack" {
+                        if let Some(t0) = ctrl_sent_at.take() {
+                            clat.lock().await.push(t0.elapsed().as_micros() as u64);
+                        }
+                        continue;
+                    }
+                    if env.event_type == "error" && env.payload["class"] == "gap_unrecoverable" {
+                        gp.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if env.event_type == "text.delta" {
+                        if !owned_set.contains(&env.stream_id) {
+                            obad.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        match tracker.observe(&env) {
+                            ApplyOutcome::Apply => {
+                                if let Some(t) = env.payload["text"].as_str() {
+                                    if let Some(h) = hashers.get_mut(&env.stream_id) {
+                                        h.update(t.as_bytes());
+                                        h.update(b"\n");
+                                    }
+                                }
+                                got_c += 1;
+                                del.fetch_add(1, Ordering::Relaxed);
+                                *local_counts.entry(env.stream_id).or_insert(0) += 1;
+                                if !midrun_captured && got_c >= expected_c / 2 {
+                                    midrun_captured = true;
+                                    let mut mg = msc.lock().await;
+                                    for (k, &v) in &local_counts {
+                                        mg.insert(k.clone(), v);
+                                    }
                                 }
                             }
-                            got_c += 1;
-                            del.fetch_add(1, Ordering::Relaxed);
-                            *local_counts.entry(env.stream_id).or_insert(0) += 1;
-                            if !midrun_captured && got_c >= expected_c / 2 {
-                                midrun_captured = true;
-                                let mut mg = msc.lock().await;
-                                for (k, &v) in &local_counts {
-                                    mg.insert(k.clone(), v);
-                                }
+                            ApplyOutcome::Duplicate => {
+                                dp.fetch_add(1, Ordering::Relaxed);
                             }
+                            ApplyOutcome::Gap { .. } => {
+                                gp.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
-                        ApplyOutcome::Duplicate => {
-                            dp.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ApplyOutcome::Gap { .. } => {
-                            gp.fetch_add(1, Ordering::Relaxed);
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -887,6 +897,7 @@ async fn main() {
         .find(|w| w[0] == "--runs")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(1);
+    let batch_frames = args.iter().any(|a| a == "--batch-frames");
 
     let mut results = Vec::new();
     for run_idx in 1..=runs {
@@ -901,6 +912,7 @@ async fn main() {
                 64,
                 true,
                 true,
+                batch_frames,
             )
             .await,
         );
@@ -915,6 +927,7 @@ async fn main() {
                 64,
                 false,
                 false,
+                batch_frames,
             )
             .await,
         );
@@ -929,6 +942,7 @@ async fn main() {
                 64,
                 false,
                 false,
+                batch_frames,
             )
             .await,
         );
@@ -943,6 +957,7 @@ async fn main() {
                 64,
                 false,
                 false,
+                batch_frames,
             )
             .await,
         );
@@ -957,6 +972,7 @@ async fn main() {
                 2048,
                 false,
                 false,
+                batch_frames,
             )
             .await,
         );

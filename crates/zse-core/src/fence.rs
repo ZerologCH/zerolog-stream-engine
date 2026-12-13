@@ -421,8 +421,9 @@ impl RunFence {
                 }
             }
         }
-        // Propagate liveness upward through ancestor links (bounded by tree depth).
-        for _ in 0..32 {
+        // Propagate liveness upward through ancestor links until fixed point (bounded by map size / 64).
+        let max_hops = children_by_parent.len().min(64);
+        for _ in 0..max_hops {
             let mut changed = false;
             for (parent, (children, _)) in children_by_parent.iter() {
                 if !has_live.contains(parent) && children.iter().any(|c| has_live.contains(c)) {
@@ -438,16 +439,16 @@ impl RunFence {
             children.retain(|c| has_live.contains(c));
             !children.is_empty()
         });
-        // If STILL over cap (e.g., unit test flooding unclosed parents without liveness oracle),
-        // evict ONLY the oldest non-live/excess entries down to max_entries, keeping newest intact.
+        // If STILL over cap (e.g., heavy flood of unclosed parents), evict any remaining non-live
+        // entries first (if present) and then the oldest entries by tick down to max_entries.
         let mut total_children: usize = children_by_parent.values().map(|(v, _)| v.len()).sum();
         if children_by_parent.len() > max_entries || total_children > max_entries {
-            let mut by_age: Vec<(u64, String, usize)> = children_by_parent
+            let mut by_priority: Vec<(bool, u64, String, usize)> = children_by_parent
                 .iter()
-                .map(|(k, (v, tick))| (*tick, k.clone(), v.len()))
+                .map(|(k, (v, tick))| (has_live.contains(k), *tick, k.clone(), v.len()))
                 .collect();
-            by_age.sort_unstable_by_key(|(tick, _, _)| *tick);
-            for (_, k, len) in by_age {
+            by_priority.sort_unstable_by_key(|(is_live_chain, tick, _, _)| (*is_live_chain, *tick));
+            for (_, _, k, len) in by_priority {
                 if children_by_parent.len() <= max_entries && total_children <= max_entries {
                     break;
                 }
